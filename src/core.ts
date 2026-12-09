@@ -1,11 +1,12 @@
 import { App, FileSystemAdapter, Notice, normalizePath, TFile } from "obsidian";
 import * as fs from "fs";
 import * as path from "path";
-import { findTmux, TmuxHub } from "./tmux";
+import { findTmux, RemoteTarget, TmuxHub } from "./tmux";
 import { TerminalSurface, themeFromCss } from "./terminal";
 import type { SemanticZoom } from "./zoom";
 import { SessionKeeper } from "./keeper";
 import { BIN_DIR } from "./agents";
+import { findSsh, loadRemoteConfig, parsePortForwards, RemoteConfig, saveRemoteConfig, validateSshHost } from "./remote";
 
 export interface Program {
 	name: string;
@@ -97,51 +98,134 @@ export interface Launch {
 	command: string;
 	/** Text typed into that process once started (then Enter), or null. */
 	typeIn: string | null;
+	/** In remote SSH mode, resolved by TmuxHub after connect using the host's $SHELL. */
+	remoteShell?: { command: string; keepShell: boolean };
 }
 
 export class VivariumCore {
 	hub: TmuxHub;
+	/** Per-device Remote SSH configuration (stored in localStorage, never in vault/data.json). */
+	remote: RemoteConfig;
 	readonly sizeOwners = new Map<string, TerminalSurface>();
 	private surfaces = new Set<TerminalSurface>();
 	private cachedTheme: ReturnType<typeof themeFromCss> | null = null;
 
 	zoom: SemanticZoom | null = null;
+	/** Control server's local unix socket path, remembered across hub rebuilds. */
+	controlSocket = "";
+	onHubStateChanged: () => void = () => {};
 	/** When the tmux server was found replaced (see makeHub). */
 	private serverRestarts: number[] = [];
 	/** Remembers what tiles run, so a reboot/crash can restore them (see keeper.ts). */
 	readonly keeper = new SessionKeeper(this);
 
 	constructor(public app: App, public settings: VivariumSettings, private pluginDir: string) {
+		this.remote = loadRemoteConfig(app);
 		this.hub = this.makeHub();
 	}
 
+	isRemote(): boolean {
+		return this.remote.enabled && validateSshHost(this.remote.host) !== null;
+	}
+
+	remoteHost(): string {
+		return validateSshHost(this.remote.host) ?? "";
+	}
+
+	/** Persist per-device remote SSH config (localStorage only) and optionally switch/reconnect the hub. */
+	applyRemoteConfig(next: RemoteConfig, reconnect = false): void {
+		this.remote = { ...next };
+		saveRemoteConfig(this.app, this.remote);
+		if (!reconnect) return;
+		this.keeper.stop();
+		this.sizeOwners.clear();
+		this.hub.dispose();
+		this.hub = this.makeHub();
+		this.onHubStateChanged();
+		// Detach existing surfaces from the old hub, then connect to the new one so live panes reattach.
+		this.surfaces.forEach((s) => s.onPanesChanged());
+		if (!this.remote.enabled) {
+			this.keeper.start();
+		}
+		if (this.tmuxAvailable()) {
+			void this.hub
+				.ensureConnected()
+				.then(() => {
+					if (this.hub.remoteControlSkipped) {
+						this.notice(`control socket already exists on ${this.remoteHost()} (host Obsidian may be running), so reverse socket forwarding was skipped`);
+					}
+					return this.hub.refreshPanes();
+				})
+				.catch((e) => {
+					console.warn("[vivarium] connect failed", e);
+				});
+		}
+	}
+
 	private makeHub(): TmuxHub {
-		const tmux = findTmux(this.settings.tmuxPath);
-		const conf = this.writeTmuxConf();
-		const hub = new TmuxHub(tmux ?? "tmux", this.settings.socketName || "vivarium", conf);
+		const socket = this.settings.socketName || "vivarium";
+		let hub: TmuxHub;
+		if (this.remote.enabled) {
+			const sshPath = findSsh(this.remote.sshPath) ?? "ssh";
+			const host = validateSshHost(this.remote.host) ?? "";
+			const target: RemoteTarget = {
+				sshPath,
+				host,
+				tmuxPath: this.remote.tmuxPath.trim(),
+				remoteVaultPath: this.remote.vaultPath.trim(),
+				forwardControlSocket: this.remote.forwardControlSocket,
+				forwardPorts: parsePortForwards(this.remote.forwardPorts),
+				historyLimit: this.settings.restoreLines,
+			};
+			// Host safety: do not write tmux.conf into the mounted vault, do not inject local PATH,
+			// and do not run local systemd-run or auto-restore host sessions from laptop state.
+			hub = new TmuxHub("tmux", socket, "", target);
+			hub.onServerRestarted = () => {
+				this.notice(`remote tmux server on ${host || "host"} restarted; press Restart on the tiles you need.`);
+			};
+			hub.pathPrefix = "";
+			hub.ownScope = false;
+		} else {
+			const tmux = findTmux(this.settings.tmuxPath);
+			const conf = this.writeTmuxConf();
+			hub = new TmuxHub(tmux ?? "tmux", socket, conf);
+			// The tmux server died (crash, OOM, killed) and took every program with it: bring back what
+			// was running, agents with their own conversation, as after a reboot.
+			// If it dies again soon after a restore (e.g. out of memory, and the restore made it worse),
+			// stop restoring: otherwise every tile restarts over and over.
+			hub.onServerRestarted = () => {
+				const now = Date.now();
+				this.serverRestarts = this.serverRestarts.filter((t) => now - t < RESTORE_LOOP_MS);
+				this.serverRestarts.push(now);
+				if (this.serverRestarts.length > 1) {
+					this.notice("tmux stopped again soon after restoring your programs, so they weren't restored this time. Press Restart on the tiles you need, one at a time.");
+					return;
+				}
+				this.keeper.restoreAll("after tmux stopped unexpectedly").catch((e) => console.warn("[vivarium] restore", e));
+			};
+			hub.pathPrefix = this.settings.agentIntegration ? BIN_DIR : ""; // the vivarium CLI, for programs and agents in tiles
+			hub.ownScope = process.platform === "linux" && this.settings.ownScope;
+		}
 		hub.onPanesChanged = () => this.surfaces.forEach((s) => s.onPanesChanged());
-		// The tmux server died (crash, OOM, killed) and took every program with it: bring back what
-		// was running, agents with their own conversation, as after a reboot.
-		// If it dies again soon after a restore (e.g. out of memory, and the restore made it worse),
-		// stop restoring: otherwise every tile restarts over and over.
-		hub.onServerRestarted = () => {
-			const now = Date.now();
-			this.serverRestarts = this.serverRestarts.filter((t) => now - t < RESTORE_LOOP_MS);
-			this.serverRestarts.push(now);
-			if (this.serverRestarts.length > 1) {
-				this.notice("tmux stopped again soon after restoring your programs, so they weren't restored this time. Press Restart on the tiles you need, one at a time.");
-				return;
-			}
-			this.keeper.restoreAll("after tmux stopped unexpectedly").catch((e) => console.warn("[vivarium] restore", e));
-		};
+		hub.onStateChanged = () => this.onHubStateChanged();
 		hub.vaultName = this.app.vault.getName();
-		hub.pathPrefix = this.settings.agentIntegration ? BIN_DIR : ""; // the vivarium CLI, for programs and agents in tiles
-		hub.ownScope = process.platform === "linux" && this.settings.ownScope;
+		hub.controlSocket = this.controlSocket;
 		return hub;
 	}
 
 	tmuxAvailable(): boolean {
+		if (this.remote.enabled) {
+			return findSsh(this.remote.sshPath) !== null && validateSshHost(this.remote.host) !== null;
+		}
 		return findTmux(this.settings.tmuxPath) !== null;
+	}
+
+	backendUnavailableMessage(): string {
+		if (this.remote.enabled) {
+			if (!findSsh(this.remote.sshPath)) return "ssh not found. Check its path in Settings → Vivarium → Remote SSH.";
+			return "Remote SSH mode is enabled, but the SSH host is empty or invalid. Check Settings → Vivarium → Remote SSH.";
+		}
+		return "tmux not found. Install it (brew install tmux) or set its path in Vivarium settings.";
 	}
 
 	private writeTmuxConf(): string {
@@ -207,6 +291,18 @@ export class VivariumCore {
 	 */
 	portableCwd(cwd: string): string {
 		if (!cwd.trim()) return "";
+		if (this.remote.enabled) {
+			const trimmed = cwd.trim();
+			if (trimmed === "~" || trimmed.startsWith("~/")) return trimmed;
+			const abs = path.posix.resolve(this.resolveCwd(trimmed));
+			const vault = this.remote.vaultPath.trim() ? path.posix.resolve(this.remote.vaultPath.trim()) : null;
+			const home = this.hub.remoteHome ? path.posix.resolve(this.hub.remoteHome) : null;
+			if (vault && abs === vault) return ".";
+			if (vault && abs.startsWith(vault + "/")) return path.posix.relative(vault, abs);
+			if (home && abs === home) return "~";
+			if (home && abs.startsWith(home + "/")) return "~/" + path.posix.relative(home, abs);
+			return abs;
+		}
 		const abs = path.resolve(this.resolveCwd(cwd));
 		const vault = path.resolve(this.vaultPath());
 		const home = process.env.HOME ? path.resolve(process.env.HOME) : null;
@@ -286,6 +382,19 @@ export class VivariumCore {
 	}
 
 	resolveCwd(cwd: string): string {
+		if (this.remote.enabled) {
+			const remoteVault = this.remote.vaultPath.trim();
+			const remoteHome = this.hub.remoteHome;
+			let c = (cwd || this.settings.defaultCwd || remoteVault || "~").trim();
+			if (c === "~") return remoteHome || "~";
+			if (c.startsWith("~/")) return remoteHome ? path.posix.join(remoteHome, c.slice(2)) : c;
+			if (!path.posix.isAbsolute(c)) {
+				const base = remoteVault || remoteHome || "~";
+				if (base === "~") return c === "." ? "~" : `~/${c}`;
+				return path.posix.join(base, c);
+			}
+			return c;
+		}
 		let c = cwd || this.settings.defaultCwd || this.vaultPath();
 		if (c.startsWith("~")) c = path.join(process.env.HOME ?? "/", c.slice(1));
 		if (!path.isAbsolute(c)) c = path.join(this.vaultPath(), c);
@@ -299,8 +408,11 @@ export class VivariumCore {
 	 * process and the tile shows "exited" when it ends.
 	 */
 	launch(spec: TileSpec): Launch {
-		const shell = process.env.SHELL || "/bin/zsh";
 		const cmd = spec.command.trim();
+		if (this.remote.enabled) {
+			return { command: "", typeIn: null, remoteShell: { command: cmd, keepShell: this.settings.keepShellAfterExit } };
+		}
+		const shell = process.env.SHELL || "/bin/zsh";
 		if (!cmd) return { command: `${shell} -l`, typeIn: null };
 		if (this.settings.keepShellAfterExit) return { command: `${shell} -l`, typeIn: cmd };
 		const q = (s: string) => "'" + s.replace(/'/g, `'\\''`) + "'";

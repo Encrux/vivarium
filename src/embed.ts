@@ -12,7 +12,7 @@ async function mount(core: VivariumCore, parent: HTMLElement, file: TFile): Prom
 		return null;
 	}
 	if (!core.tmuxAvailable()) {
-		parent.createDiv({ cls: "vivarium-term-error", text: "tmux not found. Install it (brew install tmux) or set its path in Vivarium settings." });
+		parent.createDiv({ cls: "vivarium-term-error", text: core.backendUnavailableMessage() });
 		return null;
 	}
 	const start = core.keeper.launchFor(spec); // fresh, or restored after a reboot

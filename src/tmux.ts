@@ -9,10 +9,36 @@
  */
 import { ChildProcess, execFile, spawn } from "child_process";
 import * as fs from "fs";
+import * as path from "path";
 import type { Launch } from "./core";
+import {
+	cleanupControlSocket,
+	friendlySshError,
+	inspectRemoteProcesses,
+	makeSshControlPath,
+	PortForward,
+	probeRemoteHost,
+	RemoteInspectRaw,
+	remoteVaultSocketName,
+	remoteVaultSocketPath,
+	shQuote,
+	sshRunSh,
+} from "./remote";
 
 export const SESSION = "vivarium";
 const HUB_WINDOW = "_hub";
+
+export type HubState = "disconnected" | "connecting" | "connected" | "error";
+
+export interface RemoteTarget {
+	sshPath: string;
+	host: string;
+	tmuxPath: string;
+	remoteVaultPath: string;
+	forwardControlSocket: boolean;
+	forwardPorts: PortForward[];
+	historyLimit: number;
+}
 
 export interface PaneInfo {
 	tileId: string;
@@ -110,6 +136,10 @@ export class TmuxHub {
 	/** Why the last control client went away (tmux's %exit reason or its stderr), for error messages. */
 	private exitReason = "";
 	private reconnectTimer: number | null = null;
+	/** Connection status (used for the Remote SSH status indicator). */
+	state: HubState = "disconnected";
+	lastError = "";
+	onStateChanged: () => void = () => {};
 	/**
 	 * The tmux server went away and a new one took its place: every program in it ended. Called
 	 * once the new connection is up (the keeper brings the tiles that were running back).
@@ -127,8 +157,24 @@ export class TmuxHub {
 	 * enabled (`loginctl enable-linger`) programs then keep running after you log out.
 	 */
 	ownScope = false;
+	/** Resolved remote host info (populated on connect in remote SSH mode). */
+	remoteHome = "";
+	remoteShell = "/bin/sh";
+	remoteTmux = "tmux";
+	/** Active reverse-forwarded control socket on the remote host (empty unless forwarding is active). */
+	remoteControlSocket = "";
+	/** True when reverse forwarding was requested but skipped because a host socket already existed. */
+	remoteControlSkipped = false;
+	/** Local SSH ControlMaster socket for the currently attached remote control client. */
+	private ctlSocket: string | null = null;
 
-	constructor(private tmuxPath: string, private socket: string, private confPath: string) {}
+	constructor(private tmuxPath: string, private socket: string, private confPath: string, readonly remote: RemoteTarget | null = null) {}
+
+	private setState(state: HubState, err = "") {
+		this.state = state;
+		this.lastError = err;
+		this.onStateChanged();
+	}
 
 	private args(...a: string[]): string[] {
 		return ["-L", this.socket, "-f", this.confPath, ...a];
@@ -175,6 +221,8 @@ export class TmuxHub {
 
 	private async connect(): Promise<void> {
 		if (this.disposed) throw new Error("hub disposed");
+		if (this.remote) return this.connectRemote(this.remote);
+		this.setState("connecting");
 		// Create the session (idempotently) with a placeholder window so the session survives
 		// when every tile is closed.
 		// (-A on an existing session acts like attach and fails without a terminal: that's fine.)
@@ -198,7 +246,9 @@ export class TmuxHub {
 		// If the session doesn't exist now, tmux itself failed (e.g. its server crashed on start):
 		// say so, rather than leaving tiles waiting on a server that isn't there.
 		await this.exec("has-session", "-t", SESSION).catch(() => {
-			throw new Error(created || "tmux could not create its session");
+			const msg = created || "tmux could not create its session";
+			this.setState("error", msg);
+			throw new Error(msg);
 		});
 		await this.exec("source-file", this.confPath).catch(() => {});
 		const pid = (await this.exec("display-message", "-p", "-t", SESSION, "#{pid}").catch(() => "")).trim();
@@ -209,30 +259,148 @@ export class TmuxHub {
 			stdio: ["pipe", "pipe", "pipe"],
 			env: this.env(),
 		});
+		await this.attachControlProc(proc, null, serverRestarted);
+	}
+
+	/**
+	 * Connect to the remote host's tmux server over SSH.
+	 * Host-safety: if the vivarium session already exists on the host, we attach read/write
+	 * without modifying global tmux options or touching any host files. Reverse socket forwarding
+	 * only binds when the host socket path does not exist.
+	 */
+	private async connectRemote(remote: RemoteTarget): Promise<void> {
+		this.setState("connecting");
+		const checkSockName =
+			remote.forwardControlSocket && this.controlSocket && remote.remoteVaultPath
+				? remoteVaultSocketName(this.vaultName, remote.remoteVaultPath)
+				: "";
+		let probe;
+		try {
+			probe = await probeRemoteHost(remote.sshPath, remote.host, this.socket, SESSION, remote.tmuxPath, checkSockName);
+		} catch (e) {
+			const msg = (e as Error).message;
+			this.setState("error", msg);
+			throw e;
+		}
+		if (!probe.tmux) {
+			const msg = `tmux not found on ${remote.host}. Install tmux on the host or set its path in Remote SSH settings.`;
+			this.setState("error", msg);
+			throw new Error(msg);
+		}
+		this.remoteHome = probe.home;
+		this.remoteShell = probe.shell || "/bin/sh";
+		this.remoteTmux = probe.tmux;
+
+		let pid = probe.serverPid;
+		if (!probe.sessionExists) {
+			// Only configure a brand-new Vivarium tmux server on the host; never mutate an existing one.
+			const createScript = [
+				'"$1" -L "$2" new-session -A -d -s "$3" -n "$4" "$6" &&',
+				'"$1" -L "$2" set -g status off &&',
+				'"$1" -L "$2" set -g history-limit "$5" &&',
+				'"$1" -L "$2" set -g default-terminal xterm-256color &&',
+				'"$1" -L "$2" set -g remain-on-exit on &&',
+				'"$1" -L "$2" set -g allow-rename off &&',
+				'"$1" -L "$2" set -g automatic-rename off &&',
+				'"$1" -L "$2" set -g escape-time 0 &&',
+				'"$1" -L "$2" set -g focus-events on &&',
+				'"$1" -L "$2" set-environment -g COLORTERM truecolor &&',
+				'"$1" -L "$2" set-environment -g TERM_PROGRAM vivarium &&',
+				'"$1" -L "$2" display-message -p -t "$3" "#{pid}"',
+			].join(" ");
+			try {
+				pid = (
+					await sshRunSh(remote.sshPath, remote.host, createScript, [
+						this.remoteTmux,
+						this.socket,
+						SESSION,
+						HUB_WINDOW,
+						String(Math.max(remote.historyLimit, 20000)),
+						"sh -c 'while :; do sleep 86400; done'",
+					])
+				).trim();
+			} catch (e) {
+				const msg = (e as Error).message;
+				this.setState("error", msg);
+				throw e;
+			}
+		}
+
+		const serverRestarted = !!pid && this.serverPid !== null && pid !== this.serverPid;
+		if (pid) this.serverPid = pid;
+
+		const forwardArgs: string[] = [];
+		this.remoteControlSocket = "";
+		this.remoteControlSkipped = false;
+		if (checkSockName && this.remoteHome && this.controlSocket) {
+			if (probe.sockExists) {
+				// Never unlink or overwrite an existing socket on the host.
+				this.remoteControlSkipped = true;
+				console.warn(`[vivarium] host control socket already exists on ${remote.host}; skipping reverse forward to avoid interfering with host Obsidian`);
+			} else {
+				if (!probe.vivariumDirExists) {
+					await sshRunSh(remote.sshPath, remote.host, 'mkdir -p -m 700 "$HOME/.vivarium"', []).catch(() => {});
+				}
+				const remoteSock = remoteVaultSocketPath(this.remoteHome, this.vaultName, remote.remoteVaultPath);
+				forwardArgs.push("-R", `${remoteSock}:${this.controlSocket}`);
+				this.remoteControlSocket = remoteSock;
+			}
+		}
+		for (const pf of remote.forwardPorts) {
+			forwardArgs.push("-L", `127.0.0.1:${pf.local}:127.0.0.1:${pf.remote}`);
+		}
+
+		const ctl = makeSshControlPath();
+		const remoteAttach = `${shQuote(this.remoteTmux)} -L ${shQuote(this.socket)} -C attach-session -t ${shQuote(SESSION)}`;
+		const sshArgs = [
+			"-T",
+			"-M",
+			"-S", ctl,
+			"-o", "BatchMode=yes",
+			"-o", "ConnectTimeout=10",
+			"-o", "ServerAliveInterval=15",
+			"-o", "ServerAliveCountMax=3",
+			"-o", "ControlPersist=no",
+			"-o", "ExitOnForwardFailure=no",
+			...forwardArgs,
+			"--",
+			remote.host,
+			remoteAttach,
+		];
+		const proc = spawn(remote.sshPath, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+		await this.attachControlProc(proc, ctl, serverRestarted);
+	}
+
+	private async attachControlProc(proc: ChildProcess, ctl: string | null, serverRestarted: boolean): Promise<void> {
 		this.proc = proc;
+		this.ctlSocket = ctl;
 		this.connectingProc = proc;
 		this.inBlock = false;
 		this.partial = null; // a half line from a client that died must not prefix the new one's output
 		this.exitReason = "";
 		// Only the current client's output counts (a dead one can still flush its pipe).
-		proc.stdout.on("data", (chunk: Buffer) => this.proc === proc && this.onData(chunk));
-		proc.stderr.on("data", (d) => {
+		proc.stdout?.on("data", (chunk: Buffer) => this.proc === proc && this.onData(chunk));
+		proc.stderr?.on("data", (d) => {
 			const msg = String(d).trim();
 			if (msg) this.exitReason = msg;
 			console.warn("[vivarium] tmux:", msg);
 		});
 		proc.on("exit", (code, signal) => {
+			cleanupControlSocket(ctl);
 			if (this.proc !== proc) return;
 			this.proc = null;
-			const reason = this.exitReason || (signal ? `signal ${signal}` : `code ${code}`);
+			this.ctlSocket = null;
+			const rawReason = this.exitReason || (signal ? `signal ${signal}` : `code ${code}`);
+			const reason = this.remote ? friendlySshError(rawReason, this.remote.host) : rawReason;
 			console.warn(`[vivarium] tmux control client exited (${reason})`);
-			const err = new Error(`tmux control client exited (${reason})`);
+			this.setState("disconnected", reason);
+			const err = new Error(this.remote ? reason : `tmux control client exited (${reason})`);
 			this.current?.reject(err);
 			this.current = null;
 			for (const p of this.queue) p.reject(err);
 			this.queue = [];
 			this.paneOutputOn.clear();
-			// Listeners stay registered; reconnect (and keep trying if tmux is down for a moment).
+			// Listeners stay registered; reconnect (and keep trying if tmux/SSH is down for a moment).
 			if (!this.disposed) this.reconnectSoon(0);
 		});
 
@@ -244,6 +412,10 @@ export class TmuxHub {
 			await this.refreshPanes();
 			// Default: output off for every pane until a surface subscribes.
 			for (const p of this.panes.values()) await this.setPaneOutput(p.paneId, this.listeners.has(p.paneId));
+			this.setState("connected");
+		} catch (e) {
+			this.setState("error", (e as Error).message);
+			throw e;
 		} finally {
 			this.connectingProc = null;
 		}
@@ -253,9 +425,28 @@ export class TmuxHub {
 		}
 	}
 
+	/** Cancel backoff and reconnect right away (e.g. after laptop wake or clicking the status bar). */
+	async reconnectNow(): Promise<void> {
+		if (this.disposed) return;
+		if (this.reconnectTimer !== null) {
+			window.clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		await this.ensureConnected();
+		await this.resubscribeAll();
+	}
+
+	/** Read-only remote process inspection over the active multiplexed SSH connection. */
+	inspectRemote(panePid: number): Promise<RemoteInspectRaw | null> {
+		if (!this.remote) return Promise.resolve(null);
+		return inspectRemoteProcesses(this.remote.sshPath, this.remote.host, panePid, this.ctlSocket);
+	}
+
 	private reconnectSoon(attempt: number) {
-		if (this.disposed || this.reconnectTimer !== null || attempt > 20) return;
-		const delay = [500, 1000, 2000, 5000][Math.min(attempt, 3)];
+		const maxAttempts = this.remote ? 10 : 20;
+		if (this.disposed || this.reconnectTimer !== null || attempt > maxAttempts) return;
+		const delays = this.remote ? [1000, 2000, 5000, 10000, 20000] : [500, 1000, 2000, 5000];
+		const delay = delays[Math.min(attempt, delays.length - 1)];
 		this.reconnectTimer = window.setTimeout(() => {
 			this.reconnectTimer = null;
 			if (this.disposed || this.proc) return;
@@ -438,6 +629,22 @@ export class TmuxHub {
 		return p;
 	}
 
+	private resolveRemoteLaunch(launch: Launch): Launch {
+		if (!this.remote || !launch.remoteShell) return launch;
+		const shell = this.remoteShell || "/bin/sh";
+		const cmd = launch.remoteShell.command.trim();
+		if (!cmd) return { command: `${shell} -l`, typeIn: null };
+		if (launch.remoteShell.keepShell) return { command: `${shell} -l`, typeIn: cmd };
+		return { command: `${shell} -lic ${shQuote(cmd)}`, typeIn: null };
+	}
+
+	private resolveRemoteDir(cwd: string): string {
+		let d = (cwd || this.remote?.remoteVaultPath || this.remoteHome || "/").trim();
+		if (d === "~") d = this.remoteHome || "/";
+		else if (d.startsWith("~/")) d = this.remoteHome ? path.posix.join(this.remoteHome, d.slice(2)) : d;
+		return d || "/";
+	}
+
 	private async createWindow(tileId: string, launch: Launch, cwd: string, cols: number, rows: number): Promise<PaneInfo> {
 		await this.ensureConnected();
 		let pane = this.panes.get(tileId);
@@ -445,14 +652,30 @@ export class TmuxHub {
 		await this.refreshPanes();
 		pane = this.panes.get(tileId);
 		if (pane) return pane;
-		const dir = cwd && fs.existsSync(cwd) ? cwd : process.env.HOME ?? "/";
-		// Sizes are owned by the plugin (one tile = one size), not negotiated between clients. A new
-		// window takes default-size (control clients don't count towards sizing), so the program
-		// starts at its final size; then we pin it (window-size manual for that window only).
-		await this.cmd(`set-option -g default-size ${cols}x${rows}`).catch(() => {});
-		const lines = await this.cmd(
-			`new-window -d -P -F ${tq("#{window_id} #{pane_id}")} -t ${tq(SESSION + ":")} -n ${tqLiteral(tileId)} -c ${tqLiteral(dir)} -e VIVARIUM_TILE=${tq(tileId)} -e VIVARIUM_VAULT=${tq(this.vaultName)} -e VIVARIUM_TMUX_SOCKET=${tq(this.socket)}${this.controlSocket ? ` -e VIVARIUM_SOCKET=${tq(this.controlSocket)}` : ""}${this.pathPrefix ? ` -e PATH=${tq(this.pathPrefix + ":" + this.env().PATH)}` : ""} ${tq(launch.command)}`,
-		);
+		const resolvedLaunch = this.resolveRemoteLaunch(launch);
+		const dir = this.remote ? this.resolveRemoteDir(cwd) : cwd && fs.existsSync(cwd) ? cwd : process.env.HOME ?? "/";
+		// Sizes are owned by the plugin (one tile = one size), not negotiated between clients. In
+		// local mode default-size starts the window at its final size; in remote mode we avoid
+		// mutating global host options and resize the newly created window immediately instead.
+		if (!this.remote) await this.cmd(`set-option -g default-size ${cols}x${rows}`).catch(() => {});
+		const sockEnv = this.remote
+			? this.remoteControlSocket
+				? ` -e VIVARIUM_SOCKET=${tq(this.remoteControlSocket)}`
+				: ""
+			: this.controlSocket
+				? ` -e VIVARIUM_SOCKET=${tq(this.controlSocket)}`
+				: "";
+		// Never inject the local device's PATH into a remote host.
+		const pathEnv = !this.remote && this.pathPrefix ? ` -e PATH=${tq(this.pathPrefix + ":" + this.env().PATH)}` : "";
+		const makeNewWindow = (startDir: string) =>
+			`new-window -d -P -F ${tq("#{window_id} #{pane_id}")} -t ${tq(SESSION + ":")} -n ${tqLiteral(tileId)} -c ${tqLiteral(startDir)} -e VIVARIUM_TILE=${tq(tileId)} -e VIVARIUM_VAULT=${tq(this.vaultName)} -e VIVARIUM_TMUX_SOCKET=${tq(this.socket)}${sockEnv}${pathEnv} ${tq(resolvedLaunch.command)}`;
+		let lines: string[];
+		try {
+			lines = await this.cmd(makeNewWindow(dir));
+		} catch (e) {
+			if (!this.remote || dir === (this.remoteHome || "/")) throw e;
+			lines = await this.cmd(makeNewWindow(this.remoteHome || "/"));
+		}
 		const [windowId, paneId] = (lines[0] ?? "").split(" ");
 		// Pin this window's size, so a terminal attaching to it (`vivarium attach`) doesn't resize it.
 		await this.cmd(`set-option -w -t ${tq(windowId)} window-size manual`).catch(() => {});
@@ -460,7 +683,7 @@ export class TmuxHub {
 		pane = { tileId, windowId, paneId, dead: false };
 		this.panes.set(tileId, pane);
 		this.paneOutputOn.set(paneId, true); // new windows start with output on
-		await this.typeIn(paneId, launch);
+		await this.typeIn(paneId, resolvedLaunch);
 		return pane;
 	}
 
@@ -600,5 +823,7 @@ export class TmuxHub {
 		this.proc?.stdin?.end();
 		this.proc?.kill();
 		this.proc = null;
+		cleanupControlSocket(this.ctlSocket);
+		this.ctlSocket = null;
 	}
 }

@@ -56,6 +56,7 @@ export class SessionKeeper {
 	constructor(private core: VivariumCore) {}
 
 	start() {
+		if (this.core.remote.enabled) return;
 		window.setTimeout(() => void this.tick(), 3000);
 		this.tickTimer = window.setInterval(() => void this.tick(), TICK_MS);
 		this.snapTimer = window.setInterval(() => void this.snapshot(), SNAPSHOT_MS);
@@ -74,6 +75,7 @@ export class SessionKeeper {
 
 	/** Remember what each tile is running (only writes when something changed). */
 	async tick() {
+		if (this.core.remote.enabled) return;
 		const hub = this.core.hub;
 		if (this.busy || !hub.connected || !hub.allPanes().length) return;
 		this.busy = true;
@@ -120,6 +122,7 @@ export class SessionKeeper {
 
 	/** Save recent output of tiles whose screen changed since the last snapshot. */
 	async snapshot() {
+		if (this.core.remote.enabled) return;
 		const hub = this.core.hub;
 		if (!this.core.settings.snapshots || !hub.connected || !hub.allPanes().length) return;
 		try {
@@ -166,6 +169,7 @@ export class SessionKeeper {
 	 */
 	launchFor(spec: TileSpec, end = this.lastTick()): { launch: Launch; cwd: string; restored: boolean } {
 		const fresh = { launch: this.core.launch(spec), cwd: this.core.resolveCwd(spec.cwd), restored: false };
+		if (this.core.remote.enabled) return fresh;
 		const st = this.core.tileState<RunState>(spec.id);
 		if (!wasRunningAtEnd(st, end)) return fresh;
 		const shell = process.env.SHELL || "/bin/zsh";
@@ -187,6 +191,7 @@ export class SessionKeeper {
 	 */
 	restartFor(spec: TileSpec): { launch: Launch; cwd: string } {
 		const fresh = { launch: this.core.launch(spec), cwd: this.core.resolveCwd(spec.cwd) };
+		if (this.core.remote.enabled) return fresh;
 		const st = this.core.tileState<RunState>(spec.id);
 		// a crashed tile: the agent it ran up to the crash; a running one: the agent it runs now
 		const resume = agentToResume(st, st.diedAt ?? Date.now()) ? resumeCommand(spec.command.trim(), st.agent!) : null;
@@ -205,6 +210,17 @@ export class SessionKeeper {
 
 	/** What a tile runs right now: its folder and coding agent (looked up fresh, not from the last tick). */
 	async inspect(tileId: string): Promise<{ cwd: string; agent: RunState["agent"] | null } | null> {
+		if (this.core.isRemote()) {
+			const rows = await this.core.hub.listPaneInfo();
+			const r = rows.find((x) => x.tileId === tileId);
+			if (!r) return null;
+			if (r.dead) return { cwd: r.cwd, agent: null };
+			const raw = await this.core.hub.inspectRemote(r.panePid).catch(() => null);
+			if (!raw) return { cwd: r.cwd, agent: null };
+			const tree = parseProcessTree(raw.psLines);
+			const a = findRemoteAgent(r.panePid, tree, raw.claudeSessions, raw.codexOpenFiles);
+			return { cwd: r.cwd, agent: a && { kind: a.kind, sessionId: a.sessionId } };
+		}
 		const [rows, tree] = await Promise.all([this.core.hub.listPaneInfo(), processTree()]);
 		const r = rows.find((x) => x.tileId === tileId);
 		if (!r) return null;
@@ -214,6 +230,7 @@ export class SessionKeeper {
 
 	/** On startup, or after the tmux server died: bring back every tile that was running, without waiting for its canvas. */
 	async restoreAll(why = "after restart") {
+		if (this.core.remote.enabled) return;
 		const end = this.lastTick(); // read before any tick of this session overwrites it
 		const files = this.core.app.vault.getFiles().filter((f) => f.extension === "term");
 		const wanted: TileSpec[] = [];
@@ -262,17 +279,19 @@ export function agentToResume(st: Partial<RunState>, end: number): boolean {
 
 type Tree = Map<number, { ppid: number; comm: string }>;
 
+function parseProcessTree(lines: string[]): Tree {
+	const t: Tree = new Map();
+	for (const line of lines) {
+		const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+		if (m) t.set(+m[1], { ppid: +m[2], comm: m[3] });
+	}
+	return t;
+}
+
 function processTree(): Promise<Tree> {
 	return new Promise((resolve) => {
 		execFile("ps", ["-A", "-o", "pid=,ppid=,comm="], { maxBuffer: 4 << 20 }, (err, out) => {
-			const t: Tree = new Map();
-			if (!err) {
-				for (const line of out.split("\n")) {
-					const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-					if (m) t.set(+m[1], { ppid: +m[2], comm: m[3] });
-				}
-			}
-			resolve(t);
+			resolve(err ? new Map() : parseProcessTree(out.split("\n")));
 		});
 	});
 }
@@ -326,6 +345,37 @@ function isBelow(pid: number, rootPid: number, tree: Tree): boolean {
 /** A process named `kind` (codex / claude) below this pane, if any. */
 function agentBelow(kind: string, rootPid: number, tree: Tree): number | null {
 	for (const [pid, p] of tree) if (pid !== rootPid && path.basename(p.comm) === kind && isBelow(pid, rootPid, tree)) return pid;
+	return null;
+}
+
+function findRemoteAgent(
+	rootPid: number,
+	tree: Tree,
+	claudeSessions: Map<number, string>,
+	codexOpenFiles: Map<number, string[]>,
+): Found | null {
+	const children = new Map<number, number[]>();
+	for (const [pid, p] of tree) (children.get(p.ppid) ?? children.set(p.ppid, []).get(p.ppid)!).push(pid);
+	const codex: number[] = [];
+	const stack = [rootPid];
+	for (let guard = 0; stack.length && guard < 500; guard++) {
+		const pid = stack.pop()!;
+		if (pid !== rootPid) {
+			const sid = claudeSessions.get(pid);
+			if (sid) return { kind: "claude", sessionId: sid, pid };
+			if (path.posix.basename(tree.get(pid)?.comm ?? "") === "codex") codex.push(pid);
+		}
+		stack.push(...(children.get(pid) ?? []));
+	}
+	for (const pid of codex) {
+		const files = codexOpenFiles.get(pid) ?? [];
+		for (const re of CODEX_OPEN_FILE) {
+			for (const f of files) {
+				const m = re.exec(f);
+				if (m) return { kind: "codex", sessionId: m[1].toLowerCase(), pid };
+			}
+		}
+	}
 	return null;
 }
 

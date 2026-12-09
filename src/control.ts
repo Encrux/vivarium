@@ -359,11 +359,19 @@ export class ControlServer {
 
 	/** A vault file for a file card: `p` is absolute, or relative to the vault. Must be in the vault. */
 	private vaultFile(p: string): TFile {
+		if (this.plugin.core.isRemote() && path.posix.isAbsolute(p)) {
+			const remoteBase = this.plugin.core.remote.vaultPath.trim();
+			if (remoteBase) {
+				const relRemote = path.posix.relative(path.posix.resolve(remoteBase), path.posix.resolve(p));
+				const rf = relRemote && !relRemote.startsWith("..") && !path.posix.isAbsolute(relRemote) ? this.plugin.app.vault.getFileByPath(relRemote) : null;
+				if (rf) return rf;
+			}
+		}
 		const base = this.plugin.core.vaultPath();
 		const real = (x: string) => { try { return fs.realpathSync(x); } catch { return x; } };
 		const rel = path.isAbsolute(p) ? path.relative(real(base), real(p)) : p;
 		const f = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? this.plugin.app.vault.getFileByPath(rel.split(path.sep).join("/")) : null;
-		if (!f) throw new Error(`${p} is not a file in the vault (${base}): only vault files can go on a canvas`);
+		if (!f) throw new Error(`${p} is not a file in the vault (${this.plugin.core.isRemote() ? this.plugin.core.remote.vaultPath || base : base}): only vault files can go on a canvas`);
 		return f;
 	}
 

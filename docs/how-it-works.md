@@ -136,6 +136,15 @@ MacBook Air):
 | keystroke to echo | p50 0.6 ms, p95 11 ms |
 | semantic zoom with 160 cards | ~60 fps |
 
+## Remote SSH mode
+
+You can open a workstation's vault on a laptop (mounted via `sshfs`/FUSE-T/SMB, or live-synced with Mutagen/Syncthing) and attach Vivarium to the workstation's tmux server over SSH:
+
+- **Per-device config only:** Remote SSH settings live in Obsidian's per-device `localStorage` (`vivarium-remote`), never in `data.json` or anywhere inside the vault. Mounting or syncing the vault cannot alter the host's settings.
+- **Non-destructive attach:** If Vivarium's tmux session is already running on the host, the remote client attaches via `ssh -T <host> tmux -L <socket> -C attach-session -t vivarium` without writing `tmux.conf`, without modifying global tmux options, and without running `SessionKeeper` auto-restore or local snapshots. Closing Obsidian on the laptop only detaches SSH; every host program stays running.
+- **Path & shell mapping:** Vault-relative and `~` working folders resolve against the remote vault path and the remote user's `$HOME`/`$SHELL`. The laptop's `PATH` and `SHELL` are never injected into remote tiles.
+- **Optional control socket & port forwarding:** Turning on **Forward control socket** reverse-forwards the laptop's Unix socket (`ssh -R`) so agents on the host can run `vivarium add`, `note`, and `fork` against the laptop's open canvas. Forwarding is skipped automatically if the host's socket already exists (for example, if Obsidian is still open on the host), so it never interferes with host Obsidian. **Forward localhost ports** adds `ssh -L 127.0.0.1:<port>:127.0.0.1:<port>` tunnels for dev servers shown in `.web` tiles.
+
 ## Caveats
 
 - Vivarium uses Obsidian internals the plugin API doesn't expose (see above). An Obsidian update

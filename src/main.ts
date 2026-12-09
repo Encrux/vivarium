@@ -8,6 +8,8 @@ import { ControlServer } from "./control";
 import { SemanticZoom } from "./zoom";
 import { hookTileLabel, renameTile } from "./label";
 import type { CanvasInternal, CanvasNode, CanvasView, CanvasWorkspaceEvents } from "./internal";
+import { SESSION } from "./tmux";
+import { findSsh, formatSshAttachCommand, probeRemoteHost, remoteVaultSocketName, validateSshHost } from "./remote";
 
 const TILE_EXTS = [TILE_EXT, WEB_EXT];
 
@@ -31,6 +33,7 @@ export default class VivariumPlugin extends Plugin {
 	core!: VivariumCore;
 	private unpatch: (() => void) | null = null;
 	private control: ControlServer | null = null;
+	private statusBarEl: HTMLElement | null = null;
 	zoom!: SemanticZoom;
 
 	async onload() {
@@ -53,8 +56,18 @@ export default class VivariumPlugin extends Plugin {
 		this.core.zoom = this.zoom;
 		// Agents/CLI: `vivarium add`, `vivarium note`, … (see bin/vivarium). Tiles get its path.
 		this.control = new ControlServer(this);
+		this.core.controlSocket = this.control.sockPath;
 		this.core.hub.controlSocket = this.control.sockPath;
-		if (this.settings.agentIntegration) syncAgentIntegration(true, this.settings.codexRules);
+		if (this.settings.agentIntegration && !this.core.remote.enabled) syncAgentIntegration(true, this.settings.codexRules);
+
+		this.statusBarEl = this.addStatusBarItem();
+		this.statusBarEl.addClass("vivarium-status-bar", "mod-clickable");
+		this.statusBarEl.addEventListener("click", () => void this.reconnectRemote(true));
+		this.core.onHubStateChanged = () => this.updateStatusBar();
+		this.updateStatusBar();
+		this.registerDomEvent(window, "online", () => {
+			if (this.core.isRemote() && !this.core.hub.connected) void this.core.hub.reconnectNow().catch(() => {});
+		});
 
 		this.registerView(VIEW_TYPE, (leaf) => new TermView(leaf, this.core));
 		this.registerExtensions([TILE_EXT], VIEW_TYPE);
@@ -102,10 +115,27 @@ export default class VivariumPlugin extends Plugin {
 			callback: () => void this.cleanupOrphans(),
 		});
 		this.addCommand({
+			id: "reconnect-remote",
+			name: "Reconnect remote SSH",
+			checkCallback: (checking) => {
+				if (!this.core.remote.enabled) return false;
+				if (!checking) void this.reconnectRemote(true);
+				return true;
+			},
+		});
+		this.addCommand({
 			id: "stop-all",
 			name: "Stop all programs",
-			callback: () =>
-				new ConfirmModal(this.app, "Stop all programs?", "Every program running in a tile ends. (Closing Obsidian doesn't end them, this does.) The tiles stay on your canvases; press Start to run them again.", "Stop all", () => void this.core.stopAll()).open(),
+			callback: () => {
+				const where = this.core.isRemote() ? ` on ${this.core.remoteHost()}` : "";
+				new ConfirmModal(
+					this.app,
+					"Stop all programs?",
+					`Every program running in a tile${where} ends. (Closing Obsidian doesn't end them, this does.) The tiles stay on your canvases; press Start to run them again.`,
+					"Stop all",
+					() => void this.core.stopAll(),
+				).open();
+			},
 		});
 		this.addCommand({
 			id: "remove-installed-files",
@@ -129,9 +159,23 @@ export default class VivariumPlugin extends Plugin {
 		this.registerEvent(this.app.workspace.on("layout-change", () => this.hookCanvases()));
 		this.app.workspace.onLayoutReady(() => {
 			this.hookCanvases();
-			// After a reboot/crash: bring back what was running (Claude Code resumes its own session).
-			this.core.keeper.restoreAll().catch((e) => console.warn("[vivarium] restore", e)).finally(() => this.core.keeper.start());
-			if (!this.settings.agentPromptShown) this.offerAgentIntegration();
+			if (this.core.remote.enabled) {
+				// Remote SSH mode: never run local SessionKeeper restore/polling against the host.
+				if (this.core.tmuxAvailable()) {
+					void this.core.hub
+						.ensureConnected()
+						.then(() => {
+							if (this.core.hub.remoteControlSkipped) {
+								this.core.notice(`control socket already exists on ${this.core.remoteHost()} (host Obsidian may be running), so reverse socket forwarding was skipped`);
+							}
+						})
+						.catch((e) => console.warn("[vivarium] remote connect", e));
+				}
+			} else {
+				// After a reboot/crash: bring back what was running (Claude Code resumes its own session).
+				this.core.keeper.restoreAll().catch((e) => console.warn("[vivarium] restore", e)).finally(() => this.core.keeper.start());
+				if (!this.settings.agentPromptShown) this.offerAgentIntegration();
+			}
 			// If the plugin was (re)enabled with canvases open, their .term cards show the old
 			// (or no) embed; rebuild them with ours.
 			this.forEachTermNode((n) => {
@@ -153,7 +197,10 @@ export default class VivariumPlugin extends Plugin {
 					i.setSection("vivarium").setTitle("Copy tmux attach command").setIcon("copy").onClick(async () => {
 						const spec = await this.core.readSpec(f);
 						if (!spec) return;
-						await navigator.clipboard.writeText(`tmux -L ${this.settings.socketName} attach -t vivarium:${spec.id}`);
+						const cmd = this.core.isRemote()
+							? formatSshAttachCommand(this.core.remoteHost(), this.settings.socketName, SESSION, spec.id)
+							: `tmux -L ${this.settings.socketName} attach -t ${SESSION}:${spec.id}`;
+						await navigator.clipboard.writeText(cmd);
 						this.core.notice("attach command copied");
 					}),
 				);
@@ -222,10 +269,61 @@ export default class VivariumPlugin extends Plugin {
 		).open();
 	}
 
+	updateStatusBar() {
+		const el = this.statusBarEl;
+		if (!el) return;
+		if (!this.core.remote.enabled) {
+			el.addClass("is-hidden");
+			return;
+		}
+		el.removeClass("is-hidden");
+		const host = this.core.remoteHost() || "(no host)";
+		const st = this.core.hub.state;
+		const label =
+			st === "connected"
+				? `SSH: ${host}`
+				: st === "connecting"
+					? `SSH: ${host} (connecting…)`
+					: st === "error"
+						? `SSH: ${host} (error)`
+						: `SSH: ${host} (disconnected)`;
+		el.setText(label);
+		el.toggleClass("is-error", st === "error" || st === "disconnected");
+		el.toggleClass("is-connected", st === "connected");
+		const details = [
+			`Vivarium remote SSH (${st})`,
+			this.core.hub.remoteControlSocket ? `Control socket forwarded` : null,
+			this.core.hub.remoteControlSkipped ? `Control socket skipped (host socket already exists)` : null,
+			this.core.hub.lastError ? `Last error: ${this.core.hub.lastError}` : null,
+			"Click to reconnect",
+		]
+			.filter(Boolean)
+			.join("\n");
+		el.setAttr("aria-label", details);
+	}
+
+	async reconnectRemote(notify = false) {
+		if (!this.core.remote.enabled) return;
+		if (!this.core.tmuxAvailable()) {
+			this.core.notice(this.core.backendUnavailableMessage());
+			return;
+		}
+		try {
+			await this.core.hub.reconnectNow();
+			if (this.core.hub.remoteControlSkipped) {
+				this.core.notice(`connected to ${this.core.remoteHost()} (control socket skipped: host socket already exists)`);
+			} else if (notify) {
+				this.core.notice(`connected to ${this.core.remoteHost()}`);
+			}
+		} catch (e) {
+			this.core.notice((e as Error).message);
+		}
+	}
+
 	async setAgentIntegration(on: boolean) {
 		this.settings.agentIntegration = on;
-		const added = syncAgentIntegration(on, this.settings.codexRules);
-		this.core.hub.pathPrefix = on ? BIN_DIR : "";
+		const added = this.core.remote.enabled ? [] : syncAgentIntegration(on, this.settings.codexRules);
+		this.core.hub.pathPrefix = on && !this.core.remote.enabled ? BIN_DIR : "";
 		await this.saveSettings();
 		if (on && added.length) this.core.notice("agents in tiles started from now on can use the vivarium command.");
 	}
@@ -361,7 +459,7 @@ export default class VivariumPlugin extends Plugin {
 
 	async addProgram(canvas: Canvas, program: Program, pos: { x: number; y: number }, position?: string, size?: { width: number; height: number }) {
 		if (!this.core.tmuxAvailable()) {
-			this.core.notice("tmux not found. Install it with `brew install tmux` or set its path in settings.");
+			this.core.notice(this.core.backendUnavailableMessage());
 			return;
 		}
 		const file = await this.core.createTileFile(program);
@@ -604,6 +702,129 @@ class VivariumSettingTab extends PluginSettingTab {
 						name: "Lines restored on reopen",
 						desc: "History repainted from tmux when a tile is reopened. Fewer lines show faster.",
 						render: (st) => void st.addText((t) => t.setValue(String(s.restoreLines)).onChange((v) => ((s.restoreLines = Math.max(0, parseInt(v) || 0)), save()))),
+					},
+				],
+			},
+			{
+				heading: "Remote SSH",
+				items: [
+					{
+						name: "Enable remote SSH mode",
+						desc: "Run terminals on another machine over SSH instead of locally. Stored only on this device (never in the vault), so mounting or syncing a vault cannot affect the host machine.",
+						render: (st) => void
+							st.addToggle((t) =>
+								t.setValue(this.plugin.core.remote.enabled).onChange((v) => {
+									const next = { ...this.plugin.core.remote, enabled: v };
+									this.plugin.core.applyRemoteConfig(next, true);
+									this.plugin.updateStatusBar();
+									this.refresh();
+								}),
+							),
+					},
+					{
+						name: "SSH host",
+						desc: "Host alias from ~/.ssh/config or user@host. Non-interactive key authentication is required.",
+						render: (st) => void
+							st.addText((t) =>
+								t
+									.setPlaceholder("workstation")
+									.setValue(this.plugin.core.remote.host)
+									.onChange((v) => {
+										this.plugin.core.applyRemoteConfig({ ...this.plugin.core.remote, host: v }, false);
+										this.plugin.updateStatusBar();
+									}),
+							),
+					},
+					{
+						name: "Remote vault path",
+						desc: "Absolute path of this vault on the remote host, so working folders and file cards map cleanly.",
+						render: (st) => void
+							st.addText((t) =>
+								t
+									.setPlaceholder("/home/you/vault")
+									.setValue(this.plugin.core.remote.vaultPath)
+									.onChange((v) => this.plugin.core.applyRemoteConfig({ ...this.plugin.core.remote, vaultPath: v }, false)),
+							),
+					},
+					{
+						name: "Forward control socket",
+						desc: "Lets coding agents on the host run vivarium add, note and fork against this Obsidian window. Skipped automatically if the host's socket already exists (never interferes with host Obsidian).",
+						render: (st) => void
+							st.addToggle((t) =>
+								t
+									.setValue(this.plugin.core.remote.forwardControlSocket)
+									.onChange((v) => this.plugin.core.applyRemoteConfig({ ...this.plugin.core.remote, forwardControlSocket: v }, false)),
+							),
+					},
+					{
+						name: "Forward localhost ports",
+						desc: "Comma-separated ports to forward from the host to 127.0.0.1 for web tiles (for example: 3000, 5173 or 8080:3000).",
+						render: (st) => void
+							st.addText((t) =>
+								t
+									.setPlaceholder("3000, 5173")
+									.setValue(this.plugin.core.remote.forwardPorts)
+									.onChange((v) => this.plugin.core.applyRemoteConfig({ ...this.plugin.core.remote, forwardPorts: v }, false)),
+							),
+					},
+					{
+						name: "Remote tmux path",
+						desc: "Optional path to tmux on the remote host. Leave empty to auto-detect.",
+						render: (st) => void
+							st.addText((t) =>
+								t
+									.setPlaceholder("/usr/bin/tmux")
+									.setValue(this.plugin.core.remote.tmuxPath)
+									.onChange((v) => this.plugin.core.applyRemoteConfig({ ...this.plugin.core.remote, tmuxPath: v }, false)),
+							),
+					},
+					{
+						name: "Connection",
+						desc: "Test runs a read-only check on the host without modifying anything. Reconnect applies edited host, path or port settings.",
+						render: (st) => {
+							st.addButton((b) =>
+								b.setButtonText("Test connection").onClick(async () => {
+									const r = this.plugin.core.remote;
+									const ssh = findSsh(r.sshPath);
+									if (!ssh) {
+										this.plugin.core.notice("ssh binary not found on this device");
+										return;
+									}
+									const host = validateSshHost(r.host);
+									if (!host) {
+										this.plugin.core.notice("enter a valid SSH host first");
+										return;
+									}
+									b.setDisabled(true);
+									b.setButtonText("Testing…");
+									try {
+										const sockCheck = r.forwardControlSocket && r.vaultPath.trim() ? remoteVaultSocketName(this.app.vault.getName(), r.vaultPath.trim()) : "";
+										const res = await probeRemoteHost(ssh, host, s.socketName || "vivarium", SESSION, r.tmuxPath.trim(), sockCheck);
+										if (!res.tmux) {
+											this.plugin.core.notice(`connected to ${host}, but tmux was not found`);
+										} else {
+											const sess = res.sessionExists ? `${res.windowCount} running program${res.windowCount === 1 ? "" : "s"}` : "no active Vivarium session yet";
+											const sockNote = sockCheck && res.sockExists ? "; host control socket already exists (forwarding will be skipped)" : "";
+											this.plugin.core.notice(`connected to ${host} — tmux at ${res.tmux}, ${sess}${sockNote}`);
+										}
+									} catch (e) {
+										this.plugin.core.notice((e as Error).message);
+									} finally {
+										b.setDisabled(false);
+										b.setButtonText("Test connection");
+									}
+								}),
+							);
+							st.addButton((b) =>
+								b
+									.setButtonText("Reconnect")
+									.setCta()
+									.onClick(() => {
+										this.plugin.core.applyRemoteConfig(this.plugin.core.remote, true);
+										this.plugin.updateStatusBar();
+									}),
+							);
+						},
 					},
 				],
 			},

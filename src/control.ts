@@ -357,13 +357,25 @@ export class ControlServer {
 		return this.opAdd({ op: "add", command, title: str(req.title) || `${t.file.basename} fork`, cwd: live?.cwd, near: id, nearExplicit: true, label: "fork" });
 	}
 
-	/** Add a text card (agents leaving notes/plans next to their tile). */
+	/** A vault file for a file card: `p` is absolute, or relative to the vault. Must be in the vault. */
+	private vaultFile(p: string): TFile {
+		const base = this.plugin.core.vaultPath();
+		const real = (x: string) => { try { return fs.realpathSync(x); } catch { return x; } };
+		const rel = path.isAbsolute(p) ? path.relative(real(base), real(p)) : p;
+		const f = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? this.plugin.app.vault.getFileByPath(rel.split(path.sep).join("/")) : null;
+		if (!f) throw new Error(`${p} is not a file in the vault (${base}): only vault files can go on a canvas`);
+		return f;
+	}
+
+	/** Add a text card (agents leaving notes/plans next to their tile), or with `file` a card showing a vault file. */
 	private async opNote(req: Req) {
 		const nearId = str(req.near);
 		const near = nearId ? await this.findTile(nearId) : null;
 		const canvas = near?.canvas ?? this.targetCanvas();
-		const w = num(req.width) ?? 360, h = num(req.height) ?? 200;
-		const node: CanvasNodeData = { id: newId(), type: "text", text: str(req.text) ?? "", x: 0, y: 0, width: w, height: h, ...(str(req.color) ? { color: str(req.color) } : {}) };
+		const file = str(req.file) ? this.vaultFile(str(req.file)!) : null;
+		const w = num(req.width) ?? (file ? 400 : 360), h = num(req.height) ?? (file ? 400 : 200);
+		const content = file ? { type: "file", file: file.path } : { type: "text", text: str(req.text) ?? "" };
+		const node: CanvasNodeData = { id: newId(), ...content, x: 0, y: 0, width: w, height: h, ...(str(req.color) ? { color: str(req.color) } : {}) };
 		await this.write(canvas, (d) => {
 			const nearNode = near ? d.nodes.find((n) => n.id === near.node.id) : undefined;
 			const x = num(req.x);

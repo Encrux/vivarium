@@ -27,12 +27,14 @@ Ids look like t3k9x2a. Without one, commands act on your own tile (except rm).
                                 new tile next to yours, arrow from yours; prints its id
   fork [--title T] [prompt…]    continue your Codex/Claude conversation in a new tile next to yours
   note [--color 1-6] <text…>    text card next to your tile
+  note --file PATH              card showing a vault file (doc, image, PDF) next to your tile
   send ID <text…> [--wait]      type text + Enter (--no-enter); --wait: wait until done, print screen
   read ID [--lines N]           screen (+N lines of history), blank lines squeezed
   wait ID [--for REGEX] [--idle S] [--timeout S]
                                 until the program is done (back at its prompt / quiet), print screen
   keys ID <key…>                tmux keys: C-c, Escape, Up, Enter, …
-  move ID X,Y [WxH] | focus ID | rm ID | attach ID
+  move ID X,Y [WxH] | focus ID | rm ID
+  attach ID                     for people: open a tile's program in this terminal (tmux attach)
 
   --near ID: place next to another tile instead of yours.  --vault NAME if several vaults run it.
   --json: raw output.  Without the Obsidian plugin: vivarium setup [--codex-rules] [--remove]`;
@@ -289,7 +291,9 @@ function setup(flags) {
 				return out(res, (r) => r.id);
 			}
 			case "note": {
-				const res = await rpc(flags.vault, { op: "note", text: pos.join(" "), near, color: flags.color, edge: !flags["no-edge"], label: flags.label });
+				// --file: a card showing a vault file (a doc, image, PDF, canvas), path relative to here
+				const file = flags.file ? path.resolve(flags.file) : undefined;
+				const res = await rpc(flags.vault, { op: "note", text: pos.join(" "), file, near, color: flags.color, edge: !flags["no-edge"], label: flags.label });
 				return out(res, (r) => r.nodeId);
 			}
 			case "send": {

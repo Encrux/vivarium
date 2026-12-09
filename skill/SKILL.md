@@ -17,6 +17,7 @@ Run each `vivarium` command on its own, not chained with `&&`, `;` or `||`: a pl
 | Start a program in a new tile next to yours, with an arrow from yours (prints its id) | `vivarium add [--title T] [--label L] -- <command…>` |
 | Continue this conversation in a new tile next to yours | `vivarium fork ["first prompt"]` |
 | Leave a text card next to your tile | `vivarium note "<markdown>"` |
+| Attach a document or other vault file (note, image, PDF, canvas) to your tile: a card showing it, with an arrow from yours | `vivarium note --file <path>` |
 | Type into a tile, wait until it's done, see its screen | `vivarium send <id> "<text>" --wait` |
 | See a tile's screen (+ N lines of history) | `vivarium read <id> [--lines N]` |
 | Wait for a tile to finish, or until text appears | `vivarium wait <id> [--for REGEX] [--timeout S]` |
@@ -25,6 +26,8 @@ Run each `vivarium` command on its own, not chained with `&&`, `;` or `||`: a pl
 | Move/resize, zoom to, stop + remove a tile | `vivarium move <id> X,Y [WxH]`, `focus <id>`, `rm <id>` |
 
 Notes:
+- To show the user a file, use `note --file`, not `add`: `add` starts a program in a new tile.
+  The file must be in the vault; write it there first if needed.
 - New tiles start in your current folder. `--near <id>` places them next to another tile instead.
 - `send --wait` returns when the program is back at its prompt, has exited, or has gone quiet
   (coding agents: when they stop showing "esc to interrupt"). Pass `--timeout S` for long jobs.

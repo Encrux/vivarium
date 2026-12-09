@@ -532,7 +532,13 @@ export class TerminalSurface {
 		this.pane = null;
 		this.term.reset();
 		this.lastSize = "";
-		await this.core.hub.killWindow(this.opts.tileId);
+		try {
+			await this.core.hub.killWindow(this.opts.tileId);
+		} catch (e) {
+			// e.g. tmux is down: say so instead of doing nothing
+			this.showOverlay(`Could not restart: ${(e as Error).message}`, true, "Retry");
+			return;
+		}
 		this.opts.startLaunch = launch;
 		this.opts.startCwd = cwd;
 		// A tile this device hasn't agreed to run yet shows its Start button (with the command) instead.

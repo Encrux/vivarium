@@ -89,6 +89,8 @@ export interface TileSpec {
 }
 
 export const TILE_EXT = "term";
+/** tmux dying twice within this long means restoring is part of the problem: stop doing it. */
+const RESTORE_LOOP_MS = 5 * 60_000;
 
 export interface Launch {
 	/** Process tmux runs in the pane. */
@@ -104,6 +106,8 @@ export class VivariumCore {
 	private cachedTheme: ReturnType<typeof themeFromCss> | null = null;
 
 	zoom: SemanticZoom | null = null;
+	/** When the tmux server was found replaced (see makeHub). */
+	private serverRestarts: number[] = [];
 	/** Remembers what tiles run, so a reboot/crash can restore them (see keeper.ts). */
 	readonly keeper = new SessionKeeper(this);
 
@@ -118,7 +122,16 @@ export class VivariumCore {
 		hub.onPanesChanged = () => this.surfaces.forEach((s) => s.onPanesChanged());
 		// The tmux server died (crash, OOM, killed) and took every program with it: bring back what
 		// was running, agents with their own conversation, as after a reboot.
+		// If it dies again soon after a restore (e.g. out of memory, and the restore made it worse),
+		// stop restoring: otherwise every tile restarts over and over.
 		hub.onServerRestarted = () => {
+			const now = Date.now();
+			this.serverRestarts = this.serverRestarts.filter((t) => now - t < RESTORE_LOOP_MS);
+			this.serverRestarts.push(now);
+			if (this.serverRestarts.length > 1) {
+				this.notice("tmux stopped again soon after restoring your programs, so they weren't restored this time. Press Restart on the tiles you need, one at a time.");
+				return;
+			}
 			this.keeper.restoreAll("after tmux stopped unexpectedly").catch((e) => console.warn("[vivarium] restore", e));
 		};
 		hub.vaultName = this.app.vault.getName();

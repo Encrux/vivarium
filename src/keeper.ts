@@ -86,6 +86,13 @@ export class SessionKeeper {
 				// Codex is found through files it has open, which a tick can miss: the same process
 				// still running below this pane is still that conversation
 				if (!agent && !r.dead && prev.agent && prev.agentPid && isBelow(prev.agentPid, r.panePid, tree)) agent = { ...prev.agent, pid: prev.agentPid };
+				// A conversation we just resumed runs in a new process, and Codex may not open its
+				// transcript until the next message: an agent of the same kind in this tile is still
+				// that conversation. Otherwise the next restore would start a fresh one.
+				if (!agent && !r.dead && prev.agent) {
+					const pid = agentBelow(prev.agent.kind, r.panePid, tree);
+					if (pid) agent = { ...prev.agent, pid };
+				}
 				const fg: RunState["fg"] = r.dead ? undefined : agent ? "agent" : SHELLS.has(path.basename(r.command).replace(/^-/, "")) ? "shell" : "program";
 				// The conversation is kept when the agent ends: whether to resume it is decided later,
 				// from how long before the end it stopped (see agentToResume).
@@ -314,6 +321,12 @@ function isBelow(pid: number, rootPid: number, tree: Tree): boolean {
 		p = tree.get(p)?.ppid;
 	}
 	return false;
+}
+
+/** A process named `kind` (codex / claude) below this pane, if any. */
+function agentBelow(kind: string, rootPid: number, tree: Tree): number | null {
+	for (const [pid, p] of tree) if (pid !== rootPid && path.basename(p.comm) === kind && isBelow(pid, rootPid, tree)) return pid;
+	return null;
 }
 
 async function findAgent(rootPid: number, tree: Tree): Promise<Found | null> {

@@ -302,6 +302,14 @@ export default class VivariumPlugin extends Plugin {
 		el.setAttr("aria-label", details);
 	}
 
+	rerenderTermNodes() {
+		this.forEachTermNode((n) => {
+			if (n.file?.extension !== TILE_EXT) return;
+			n.unloadChild?.();
+			n.render?.();
+		});
+	}
+
 	async reconnectRemote(notify = false) {
 		if (!this.core.remote.enabled) return;
 		if (!this.core.tmuxAvailable()) {
@@ -310,6 +318,7 @@ export default class VivariumPlugin extends Plugin {
 		}
 		try {
 			await this.core.hub.reconnectNow();
+			this.rerenderTermNodes();
 			if (this.core.hub.remoteControlSkipped) {
 				this.core.notice(`connected to ${this.core.remoteHost()} (control socket skipped: host socket already exists)`);
 			} else if (notify) {
@@ -716,6 +725,7 @@ class VivariumSettingTab extends PluginSettingTab {
 								t.setValue(this.plugin.core.remote.enabled).onChange((v) => {
 									const next = { ...this.plugin.core.remote, enabled: v };
 									this.plugin.core.applyRemoteConfig(next, true);
+									this.plugin.rerenderTermNodes();
 									this.plugin.updateStatusBar();
 									this.refresh();
 								}),
@@ -821,6 +831,7 @@ class VivariumSettingTab extends PluginSettingTab {
 									.setCta()
 									.onClick(() => {
 										this.plugin.core.applyRemoteConfig(this.plugin.core.remote, true);
+										this.plugin.rerenderTermNodes();
 										this.plugin.updateStatusBar();
 									}),
 							);

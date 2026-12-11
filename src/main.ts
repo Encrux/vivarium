@@ -212,7 +212,9 @@ export default class VivariumPlugin extends Plugin {
 			this.app.vault.on("delete", (f) => {
 				if (!(f instanceof TFile) || f.extension !== TILE_EXT) return;
 				const id = this.idCache.get(f.path);
-				if (id) this.core.stopTile(id).catch(() => {});
+				if (id) {
+					void this.core.stopTile(id).finally(() => this.core.setTileState(id, null));
+				}
 			}),
 		);
 		this.registerEvent(this.app.vault.on("create", (f) => {
@@ -502,7 +504,7 @@ export default class VivariumPlugin extends Plugin {
 		const surfaces = this.core.surfacesFor(spec.id);
 		if (surfaces.length) await surfaces[0].restart();
 		else {
-			const { launch, cwd } = this.core.keeper.restartFor(spec);
+			const { launch, cwd } = await this.core.keeper.prepareRelaunch(spec);
 			await this.core.hub.respawn(spec.id, launch, cwd);
 		}
 	}

@@ -1,5 +1,6 @@
 import { App, FileSystemAdapter, Notice, normalizePath, TFile } from "obsidian";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { findTmux, RemoteTarget, TmuxHub } from "./tmux";
 import { TerminalSurface, themeFromCss } from "./terminal";
@@ -362,22 +363,100 @@ export class VivariumCore {
 	}
 
 	// ---- per-device tile state (never in the vault: no git churn, nothing machine-specific synced) ----
+	// Persisted both in Obsidian's localStorage and ~/.vivarium/state/<vault>.json (mode 0600) so
+	// agent session IDs survive vault re-opens / localStorage resets and can be read over Remote SSH.
 	private stateCache: Record<string, Record<string, unknown>> | null = null;
 	private stateTimer: number | null = null;
+	private diskLastTick = 0;
+
+	private stateFilePath(): string {
+		const vault = this.app.vault.getName().replace(/[^\w.-]+/g, "_");
+		return path.join(os.homedir(), ".vivarium", "state", `${vault}.json`);
+	}
+
+	private ensureStateCache(): Record<string, Record<string, unknown>> {
+		if (this.stateCache) return this.stateCache;
+		const local = (this.app.loadLocalStorage("vivarium-tile-state") as Record<string, Record<string, unknown>> | null) ?? {};
+		const merged: Record<string, Record<string, unknown>> = { ...local };
+		try {
+			const raw = JSON.parse(fs.readFileSync(this.stateFilePath(), "utf8")) as {
+				lastTick?: unknown;
+				tiles?: Record<string, Record<string, unknown>>;
+			} | null;
+			if (typeof raw?.lastTick === "number" && Number.isFinite(raw.lastTick)) this.diskLastTick = raw.lastTick;
+			if (raw?.tiles && typeof raw.tiles === "object") {
+				for (const [id, diskTile] of Object.entries(raw.tiles)) {
+					const cur = merged[id];
+					if (!cur) {
+						merged[id] = diskTile;
+					} else if (!cur.agent && diskTile.agent) {
+						merged[id] = { ...cur, agent: diskTile.agent, agentAt: diskTile.agentAt };
+					}
+				}
+			}
+		} catch {
+			// best effort: file doesn't exist yet
+		}
+		this.stateCache = merged;
+		return merged;
+	}
+
+	private flushTileState() {
+		if (this.remote.enabled || !this.stateCache) return;
+		this.app.saveLocalStorage("vivarium-tile-state", this.stateCache);
+		try {
+			const file = this.stateFilePath();
+			fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+			const tmp = `${file}.${process.pid}.tmp`;
+			const lastTick = Math.max(this.diskLastTick, Number(this.app.loadLocalStorage("vivarium-keeper-last-tick")) || 0);
+			fs.writeFileSync(tmp, JSON.stringify({ lastTick, tiles: this.stateCache }), { mode: 0o600 });
+			fs.renameSync(tmp, file);
+		} catch {
+			// best effort
+		}
+	}
+
+	/** Read last keeper tick (localStorage or ~/.vivarium/state/<vault>.json). */
+	lastKeeperTick(): number {
+		if (this.remote.enabled) return this.hub.remoteLastTick;
+		this.ensureStateCache();
+		const local = Number(this.app.loadLocalStorage("vivarium-keeper-last-tick")) || 0;
+		return Math.max(local, this.diskLastTick);
+	}
+
+	saveLastKeeperTick(ts: number) {
+		if (this.remote.enabled) return;
+		this.diskLastTick = ts;
+		this.app.saveLocalStorage("vivarium-keeper-last-tick", ts);
+		if (this.stateTimer === null && this.stateCache) {
+			this.stateTimer = window.setTimeout(() => {
+				this.stateTimer = null;
+				this.flushTileState();
+			}, 1000);
+		}
+	}
 
 	tileState<T = Record<string, unknown>>(id: string): Partial<T> {
-		this.stateCache ??= (this.app.loadLocalStorage("vivarium-tile-state") as Record<string, Record<string, unknown>>) ?? {};
-		return (this.stateCache[id] ?? {}) as Partial<T>;
+		if (this.remote.enabled) {
+			return (this.hub.remoteTileStates[id] ?? {}) as Partial<T>;
+		}
+		return (this.ensureStateCache()[id] ?? {}) as Partial<T>;
 	}
 
 	setTileState(id: string, patch: Record<string, unknown> | null) {
-		this.stateCache ??= (this.app.loadLocalStorage("vivarium-tile-state") as Record<string, Record<string, unknown>>) ?? {};
-		if (patch === null) delete this.stateCache[id];
-		else this.stateCache[id] = { ...this.stateCache[id], ...patch };
+		if (this.remote.enabled) {
+			// In Remote SSH mode, keep updates strictly in memory (never overwrite laptop or host disk state).
+			if (patch === null) delete this.hub.remoteTileStates[id];
+			else this.hub.remoteTileStates[id] = { ...this.hub.remoteTileStates[id], ...patch };
+			return;
+		}
+		const cache = this.ensureStateCache();
+		if (patch === null) delete cache[id];
+		else cache[id] = { ...cache[id], ...patch };
 		if (this.stateTimer !== null) window.clearTimeout(this.stateTimer);
 		this.stateTimer = window.setTimeout(() => {
 			this.stateTimer = null;
-			this.app.saveLocalStorage("vivarium-tile-state", this.stateCache);
+			this.flushTileState();
 		}, 500);
 	}
 
@@ -487,7 +566,8 @@ export class VivariumCore {
 		this.keeper.stop();
 		if (this.stateTimer !== null) {
 			window.clearTimeout(this.stateTimer);
-			this.app.saveLocalStorage("vivarium-tile-state", this.stateCache);
+			this.stateTimer = null;
+			this.flushTileState();
 		}
 		this.hub.dispose();
 	}

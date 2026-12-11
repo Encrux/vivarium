@@ -18,6 +18,7 @@ import {
 	makeSshControlPath,
 	PortForward,
 	probeRemoteHost,
+	readRemoteTileState,
 	RemoteInspectRaw,
 	remoteVaultSocketName,
 	remoteVaultSocketPath,
@@ -161,6 +162,9 @@ export class TmuxHub {
 	remoteHome = "";
 	remoteShell = "/bin/sh";
 	remoteTmux = "tmux";
+	/** Read-only snapshot of the host's saved tile state (~/.vivarium/state/<vault>.json). */
+	remoteTileStates: Record<string, Record<string, unknown>> = {};
+	remoteLastTick = 0;
 	/** Active reverse-forwarded control socket on the remote host (empty unless forwarding is active). */
 	remoteControlSocket = "";
 	/** True when reverse forwarding was requested but skipped because a host socket already existed. */
@@ -369,6 +373,13 @@ export class TmuxHub {
 		];
 		const proc = spawn(remote.sshPath, sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
 		await this.attachControlProc(proc, ctl, serverRestarted);
+		// Read-only fetch of the host's saved tile session state over the active multiplexed socket
+		// so starting/restarting a closed Codex or Claude tile resumes its existing conversation.
+		const st = await readRemoteTileState(remote.sshPath, remote.host, this.vaultName, ctl).catch(() => null);
+		if (st) {
+			this.remoteTileStates = st.tiles;
+			this.remoteLastTick = st.lastTick;
+		}
 	}
 
 	private async attachControlProc(proc: ChildProcess, ctl: string | null, serverRestarted: boolean): Promise<void> {

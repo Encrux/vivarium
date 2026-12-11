@@ -30,12 +30,14 @@ export interface SurfaceOptions {
 	/** How to start it if its tmux window doesn't exist yet: fresh, or restored after a reboot. */
 	startLaunch?: Launch;
 	startCwd?: string;
+	/** Computed right before creating a missing window (after connect has loaded remote/disk state). */
+	prepareStart?: () => { launch: Launch; cwd: string };
 	/** How "Restart" starts it (e.g. a coding agent with its own conversation); default: launch/cwd. */
-	relaunch?: () => { launch: Launch; cwd: string };
+	relaunch?: () => Promise<{ launch: Launch; cwd: string }> | { launch: Launch; cwd: string };
 	cwd: string;
 	tileId: string;
 	/** Ask before starting a tile this device hasn't run (e.g. it arrived by git pull). */
-	consent?: { needed: () => boolean; grant: () => void; command: string; cwd: string };
+	consent?: { needed: () => boolean; grant: () => void; command: string | (() => string); cwd: string | (() => string) };
 }
 
 export class TerminalSurface {
@@ -128,20 +130,33 @@ export class TerminalSurface {
 	}
 
 	async start(): Promise<void> {
+		// Connect first so we see already-running panes (and load remote host state) before deciding
+		// whether to ask for Start consent or create a new window. Never mask a connection error as
+		// a consent prompt.
+		try {
+			await this.core.hub.ensureConnected();
+			if (!this.core.hub.getPane(this.opts.tileId)) await this.core.hub.refreshPanes();
+		} catch (e) {
+			if (!this.disposed) this.showOverlay(`Could not connect: ${(e as Error).message}`, true, "Retry");
+			return;
+		}
+		if (this.disposed) return;
+		const existing = this.core.hub.getPane(this.opts.tileId);
+		const consent = this.opts.consent;
+		if (!existing && consent?.needed()) return this.showConsent(consent);
 		// Wait until we're laid out so a new program starts at the tile's real size (no initial
 		// reflow, no zsh "%" partial-line marker). Existing tmux windows don't care.
-		const consent = this.opts.consent;
-		if (consent?.needed()) {
-			// Already running here (e.g. started from the CLI)? Then just show it.
-			const running = await this.core.hub.ensureConnected().then(() => this.core.hub.refreshPanes()).then(() => !!this.core.hub.getPane(this.opts.tileId), () => false);
-			if (!running) return this.showConsent(consent);
-		}
-		if (!this.core.hub.getPane(this.opts.tileId)) await this.waitForLayout();
+		if (!existing) await this.waitForLayout();
 		if (this.disposed) return;
 		if (this.el.clientWidth > 10) this.fit.fit();
 		const { cols, rows } = this.proposeSize();
+		const prepared = existing ? null : this.opts.prepareStart?.() ?? null;
+		const launch = this.opts.startLaunch ?? prepared?.launch ?? this.opts.launch;
+		const cwd = this.opts.startCwd ?? prepared?.cwd ?? this.opts.cwd;
+		this.opts.startLaunch = undefined;
+		this.opts.startCwd = undefined;
 		try {
-			this.pane = await this.core.hub.ensureWindow(this.opts.tileId, this.opts.startLaunch ?? this.opts.launch, this.opts.startCwd ?? this.opts.cwd, cols, rows);
+			this.pane = await this.core.hub.ensureWindow(this.opts.tileId, launch, cwd, cols, rows);
 		} catch (e) {
 			this.showOverlay(`Could not start tmux: ${(e as Error).message}`, true, "Retry");
 			return;
@@ -506,10 +521,12 @@ export class TerminalSurface {
 	/** "Start this?" for a tile this device never ran: shows exactly what would run, and where. */
 	private showConsent(c: NonNullable<SurfaceOptions["consent"]>) {
 		this.hideOverlay();
+		const cmdText = typeof c.command === "function" ? c.command() : c.command;
+		const cwdText = typeof c.cwd === "function" ? c.cwd() : c.cwd;
 		const o = (this.overlayEl = this.el.createDiv({ cls: "vivarium-term-overlay vivarium-consent" }));
 		o.createDiv({ text: "Not started on this device yet. It would run:" });
-		o.createEl("code", { text: c.command });
-		o.createDiv({ cls: "vivarium-consent-cwd", text: `in ${c.cwd}` });
+		o.createEl("code", { text: cmdText });
+		o.createDiv({ cls: "vivarium-consent-cwd", text: `in ${cwdText}` });
 		const b = o.createEl("button", { text: "Start", cls: "mod-cta" });
 		b.addEventListener("click", (e) => {
 			e.stopPropagation();
@@ -526,7 +543,12 @@ export class TerminalSurface {
 
 	async restart() {
 		this.hideOverlay();
-		const { launch, cwd } = this.opts.relaunch?.() ?? { launch: this.opts.launch, cwd: this.opts.cwd };
+		if (!this.pane && !this.core.hub.getPane(this.opts.tileId)) {
+			// Retrying after a connection failure (or starting a closed tile): don't kill anything.
+			await this.start();
+			return;
+		}
+		const { launch, cwd } = (await this.opts.relaunch?.()) ?? { launch: this.opts.launch, cwd: this.opts.cwd };
 		// A new window for the program (see TmuxHub.respawn), started at this tile's size.
 		this.detachStream();
 		this.pane = null;

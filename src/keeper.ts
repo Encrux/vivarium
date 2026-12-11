@@ -37,8 +37,16 @@ export interface RunState {
  * time we looked (see LAST_TICK_KEY) ended with the session, not because you quit it.
  */
 const ENDED_WITH_SESSION_MS = 45_000;
-const LAST_TICK_KEY = "vivarium-keeper-last-tick";
 const validAgent = (st: Partial<RunState>) => !!st.agent && /^[\w-]{8,}$/.test(st.agent.sessionId);
+
+/** If a tile's configured command launches Claude Code or Codex, return which kind. */
+export function specAgentKind(command: string): "claude" | "codex" | null {
+	const first = command.trim().split(/\s+/)[0] ?? "";
+	const bin = path.posix.basename(first).toLowerCase();
+	if (bin === "codex" || bin.startsWith("codex-")) return "codex";
+	if (bin === "claude" || bin.startsWith("claude-")) return "claude";
+	return null;
+}
 
 const TICK_MS = 10_000;
 const SNAPSHOT_MS = 30_000;
@@ -95,6 +103,14 @@ export class SessionKeeper {
 					const pid = agentBelow(prev.agent.kind, r.panePid, tree);
 					if (pid) agent = { ...prev.agent, pid };
 				}
+				// Fallback: Codex & Claude print their resume command (`codex resume <uuid>` /
+				// `claude --resume <id>`) when exiting or in status. Capture it from scrollback if
+				// we haven't detected a live session from processes/fds yet.
+				if (!agent && !prev.agent) {
+					const screen = await hub.capturePlain(r.paneId, 60).catch(() => "");
+					const fromScreen = agentFromScreen(screen);
+					if (fromScreen) agent = { ...fromScreen, pid: r.panePid };
+				}
 				const fg: RunState["fg"] = r.dead ? undefined : agent ? "agent" : SHELLS.has(path.basename(r.command).replace(/^-/, "")) ? "shell" : "program";
 				// The conversation is kept when the agent ends: whether to resume it is decided later,
 				// from how long before the end it stopped (see agentToResume).
@@ -112,7 +128,7 @@ export class SessionKeeper {
 					this.core.setTileState(r.tileId, next as Record<string, unknown>);
 				}
 			}
-			this.core.app.saveLocalStorage(LAST_TICK_KEY, now);
+			this.core.saveLastKeeperTick(now);
 		} catch (e) {
 			console.debug("[vivarium] keeper tick", e);
 		} finally {
@@ -152,9 +168,12 @@ export class SessionKeeper {
 		}
 	}
 
-	/** Forget a tile you stopped on purpose: it must not come back after a restart. */
+	/**
+	 * Mark a tile stopped on purpose: it won't auto-restore on boot, while keeping its last
+	 * remembered agent conversation so pressing Start later resumes where you left off.
+	 */
 	forget(tileId: string) {
-		this.core.setTileState(tileId, { running: false, fg: undefined, agent: undefined, agentAt: undefined, agentPid: undefined, diedAt: undefined });
+		this.core.setTileState(tileId, { running: false, fg: undefined, diedAt: undefined });
 		this.lastSnap.delete(tileId);
 		try {
 			fs.unlinkSync(this.snapPath(tileId));
@@ -163,19 +182,51 @@ export class SessionKeeper {
 		}
 	}
 
+	/** Pick the resume command for a tile if we know its agent conversation. */
+	private resumeFor(spec: TileSpec, st: Partial<RunState>, end: number, explicitStart: boolean): string | null {
+		if (!validAgent(st)) return null;
+		const ownKind = specAgentKind(spec.command);
+		// Always resume a Codex/Claude tile's own conversation when starting/restarting it, or when
+		// the agent was running near the end of the session (reboot / crash / logout).
+		if (agentToResume(st, end) || (ownKind && ownKind === st.agent!.kind && (explicitStart || wasRunningAtEnd(st, end)))) {
+			return resumeCommand(spec.command.trim(), st.agent!);
+		}
+		return null;
+	}
+
+	private launchWithCommand(cmd: string): Launch {
+		if (this.core.remote.enabled) {
+			return { command: "", typeIn: null, remoteShell: { command: cmd, keepShell: true } };
+		}
+		const shell = process.env.SHELL || "/bin/zsh";
+		return { command: `${shell} -l`, typeIn: cmd };
+	}
+
+	/** Human-readable command that Start will run (shows `codex resume …` when resuming). */
+	displayCommandFor(spec: TileSpec, end = this.lastTick()): string {
+		const st = this.core.tileState<RunState>(spec.id);
+		const resume = this.resumeFor(spec, st, end, true);
+		return resume ?? (spec.command.trim() || "login shell");
+	}
+
 	/**
-	 * How to start a tile whose tmux window doesn't exist. Normally: fresh. If it was running
-	 * when the machine went down: restored (see file header).
+	 * How to start a tile whose tmux window doesn't exist. Resumes the tile's last known
+	 * Codex/Claude conversation if available (including via host state in Remote SSH mode);
+	 * otherwise restores shell/program output after a reboot, or starts fresh.
 	 */
 	launchFor(spec: TileSpec, end = this.lastTick()): { launch: Launch; cwd: string; restored: boolean } {
 		const fresh = { launch: this.core.launch(spec), cwd: this.core.resolveCwd(spec.cwd), restored: false };
-		if (this.core.remote.enabled) return fresh;
 		const st = this.core.tileState<RunState>(spec.id);
+		const resume = this.resumeFor(spec, st, end, true);
+		if (this.core.remote.enabled) {
+			if (!resume) return fresh;
+			const cwd = st.cwd || fresh.cwd;
+			return { launch: this.launchWithCommand(resume), cwd, restored: true };
+		}
+		const cwd = st.cwd && fs.existsSync(st.cwd) ? st.cwd : fresh.cwd;
+		if (resume) return { launch: this.launchWithCommand(resume), cwd, restored: true };
 		if (!wasRunningAtEnd(st, end)) return fresh;
 		const shell = process.env.SHELL || "/bin/zsh";
-		const cwd = st.cwd && fs.existsSync(st.cwd) ? st.cwd : fresh.cwd;
-		const resume = agentToResume(st, end) ? resumeCommand(spec.command.trim(), st.agent!) : null;
-		if (resume) return { launch: { command: `${shell} -l`, typeIn: resume }, cwd, restored: true };
 		const snap = this.snapPath(spec.id);
 		const replay = fs.existsSync(snap) ? `cat ${q(snap)}; printf '\\n\\033[2m── restored after restart ──\\033[0m\\n\\n'; ` : "";
 		return {
@@ -191,21 +242,36 @@ export class SessionKeeper {
 	 */
 	restartFor(spec: TileSpec): { launch: Launch; cwd: string } {
 		const fresh = { launch: this.core.launch(spec), cwd: this.core.resolveCwd(spec.cwd) };
-		if (this.core.remote.enabled) return fresh;
 		const st = this.core.tileState<RunState>(spec.id);
-		// a crashed tile: the agent it ran up to the crash; a running one: the agent it runs now
-		const resume = agentToResume(st, st.diedAt ?? Date.now()) ? resumeCommand(spec.command.trim(), st.agent!) : null;
+		const resume = this.resumeFor(spec, st, st.diedAt ?? this.lastTick() ?? Date.now(), true);
 		if (!resume) return fresh;
-		const shell = process.env.SHELL || "/bin/zsh";
-		const cwd = st.cwd && fs.existsSync(st.cwd) ? st.cwd : fresh.cwd;
+		const cwd = this.core.remote.enabled ? st.cwd || fresh.cwd : st.cwd && fs.existsSync(st.cwd) ? st.cwd : fresh.cwd;
 		this.core.setTileState(spec.id, { agentAt: Date.now(), diedAt: undefined });
-		return { launch: { command: `${shell} -l`, typeIn: resume }, cwd };
+		return { launch: this.launchWithCommand(resume), cwd };
+	}
+
+	/**
+	 * Before killing/restarting a tile, inspect the live or dead pane (and its scrollback) so we
+	 * capture any Codex/Claude session ID that started since the last keeper tick (or over Remote SSH).
+	 */
+	async prepareRelaunch(spec: TileSpec): Promise<{ launch: Launch; cwd: string }> {
+		const pane = this.core.hub.getPane(spec.id);
+		if (pane) {
+			const live = await this.inspect(spec.id).catch(() => null);
+			if (live?.agent) {
+				this.core.setTileState(spec.id, {
+					agent: live.agent,
+					agentAt: Date.now(),
+					cwd: live.cwd || undefined,
+				});
+			}
+		}
+		return this.restartFor(spec);
 	}
 
 	/** When the keeper last looked at the tiles (in this or the previous Obsidian session). */
 	lastTick(): number {
-		const t = Number(this.core.app.loadLocalStorage(LAST_TICK_KEY));
-		return Number.isFinite(t) && t > 0 ? t : 0;
+		return this.core.lastKeeperTick();
 	}
 
 	/** What a tile runs right now: its folder and coding agent (looked up fresh, not from the last tick). */
@@ -214,17 +280,30 @@ export class SessionKeeper {
 			const rows = await this.core.hub.listPaneInfo();
 			const r = rows.find((x) => x.tileId === tileId);
 			if (!r) return null;
-			if (r.dead) return { cwd: r.cwd, agent: null };
-			const raw = await this.core.hub.inspectRemote(r.panePid).catch(() => null);
-			if (!raw) return { cwd: r.cwd, agent: null };
-			const tree = parseProcessTree(raw.psLines);
-			const a = findRemoteAgent(r.panePid, tree, raw.claudeSessions, raw.codexOpenFiles);
+			let a: Found | null = null;
+			if (!r.dead) {
+				const raw = await this.core.hub.inspectRemote(r.panePid).catch(() => null);
+				if (raw) {
+					const tree = parseProcessTree(raw.psLines);
+					a = findRemoteAgent(r.panePid, tree, raw.claudeSessions, raw.codexOpenFiles);
+				}
+			}
+			if (!a) {
+				const screen = await this.core.hub.capturePlain(r.paneId, 60).catch(() => "");
+				const fromScreen = agentFromScreen(screen);
+				if (fromScreen) a = { ...fromScreen, pid: r.panePid };
+			}
 			return { cwd: r.cwd, agent: a && { kind: a.kind, sessionId: a.sessionId } };
 		}
 		const [rows, tree] = await Promise.all([this.core.hub.listPaneInfo(), processTree()]);
 		const r = rows.find((x) => x.tileId === tileId);
 		if (!r) return null;
-		const a = r.dead ? null : await findAgent(r.panePid, tree);
+		let a = r.dead ? null : await findAgent(r.panePid, tree);
+		if (!a) {
+			const screen = await this.core.hub.capturePlain(r.paneId, 60).catch(() => "");
+			const fromScreen = agentFromScreen(screen);
+			if (fromScreen) a = { ...fromScreen, pid: r.panePid };
+		}
 		return { cwd: r.cwd, agent: a && { kind: a.kind, sessionId: a.sessionId } };
 	}
 
@@ -277,20 +356,25 @@ export function agentToResume(st: Partial<RunState>, end: number): boolean {
 	return validAgent(st) && (st.fg === "agent" || nearEnd(st.agentAt, end));
 }
 
-type Tree = Map<number, { ppid: number; comm: string }>;
+type ProcEntry = { ppid: number; comm: string; args: string };
+type Tree = Map<number, ProcEntry>;
 
 function parseProcessTree(lines: string[]): Tree {
 	const t: Tree = new Map();
 	for (const line of lines) {
 		const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-		if (m) t.set(+m[1], { ppid: +m[2], comm: m[3] });
+		if (!m) continue;
+		const args = m[3].trim();
+		const first = args.split(/\s+/)[0] ?? "";
+		const comm = path.posix.basename(first.replace(/^-/, ""));
+		t.set(+m[1], { ppid: +m[2], comm, args });
 	}
 	return t;
 }
 
 function processTree(): Promise<Tree> {
 	return new Promise((resolve) => {
-		execFile("ps", ["-A", "-o", "pid=,ppid=,comm="], { maxBuffer: 4 << 20 }, (err, out) => {
+		execFile("ps", ["-A", "-o", "pid=,ppid=,args="], { maxBuffer: 8 << 20 }, (err, out) => {
 			resolve(err ? new Map() : parseProcessTree(out.split("\n")));
 		});
 	});
@@ -320,16 +404,56 @@ const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 /** Files a running Codex holds open that name its thread (= session): the transcript it appends to
  *  (sessions/YYYY/MM/DD/rollout-<time>-<thread>[_<rollout>].jsonl), and its writer lock. */
 const CODEX_OPEN_FILE = [
-	new RegExp(`/rollout-\\d{4}-\\d\\d-\\d\\dT\\d\\d-\\d\\d-\\d\\d-(${UUID})(?:_${UUID})?\\.jsonl$`, "i"),
+	new RegExp(`/rollout-.*-(${UUID})(?:_${UUID})?\\.jsonl$`, "i"),
 	new RegExp(`/thread-writer-locks/(${UUID})\\.lock$`, "i"),
+	new RegExp(`/\\.codex/sessions/.*(${UUID}).*\\.jsonl$`, "i"),
 ];
+
+const CODEX_ARGS_RE = new RegExp(`\\bcodex(?:\\S*)\\s+resume\\s+(${UUID})\\b`, "i");
+const CLAUDE_ARGS_RE = /\bclaude(?:\S*)\s+(?:.*?\s)?(?:--resume|-r)\s+([\w-]{8,})\b/i;
+const CODEX_SCREEN_RE = new RegExp(`codex\\s+resume\\s+(${UUID})`, "gi");
+const CLAUDE_SCREEN_RE = new RegExp(`claude\\s+(?:--resume|-r)\\s+(${UUID}|[\\w-]{12,})`, "gi");
+
+/** Extract a session ID directly from a process's command line (e.g. `codex resume <uuid>`). */
+export function agentFromArgs(args: string): NonNullable<RunState["agent"]> | null {
+	const cm = CODEX_ARGS_RE.exec(args);
+	if (cm) return { kind: "codex", sessionId: cm[1].toLowerCase() };
+	if (!/--fork-session\b/.test(args)) {
+		const cl = CLAUDE_ARGS_RE.exec(args);
+		if (cl) return { kind: "claude", sessionId: cl[1] };
+	}
+	return null;
+}
+
+/** Extract the most recent resume hint printed in a pane's scrollback (e.g. when Codex/Claude exits). */
+export function agentFromScreen(screen: string): NonNullable<RunState["agent"]> | null {
+	if (!screen) return null;
+	let lastCodex: string | null = null;
+	for (const m of screen.matchAll(CODEX_SCREEN_RE)) lastCodex = m[1].toLowerCase();
+	if (lastCodex) return { kind: "codex", sessionId: lastCodex };
+	let lastClaude: string | null = null;
+	for (const m of screen.matchAll(CLAUDE_SCREEN_RE)) lastClaude = m[1];
+	if (lastClaude) return { kind: "claude", sessionId: lastClaude };
+	return null;
+}
+
+function matchesAgent(p: ProcEntry | undefined, kind: "codex" | "claude"): boolean {
+	if (!p) return false;
+	const c = p.comm.toLowerCase();
+	if (c === kind || c.startsWith(`${kind}-`)) return true;
+	const tokens = p.args.split(/\s+/).slice(0, 3);
+	return tokens.some((tok) => {
+		const b = path.posix.basename(tok).toLowerCase();
+		return b === kind || b.startsWith(`${kind}-`);
+	});
+}
 
 /**
  * The coding agent running below this pane's shell, and its session:
+ *   - Command-line args (`codex resume <uuid>`, `claude --resume <id>`): instant, even before files open.
  *   - Claude Code writes ~/.claude/sessions/<pid>.json.
- *   - Codex has no such file, but keeps its transcript (and a lock named after it) open while it
- *     runs, so we ask the OS which files the codex process has open. Before your first message
- *     there is no transcript yet, and nothing to resume either.
+ *   - Codex keeps its transcript (or lock) open while running, so we inspect open files for any
+ *     descendant process running codex (including native binaries like `codex-tui` or `node .../codex`).
  */
 type Found = NonNullable<RunState["agent"]> & { pid: number };
 
@@ -342,9 +466,9 @@ function isBelow(pid: number, rootPid: number, tree: Tree): boolean {
 	return false;
 }
 
-/** A process named `kind` (codex / claude) below this pane, if any. */
-function agentBelow(kind: string, rootPid: number, tree: Tree): number | null {
-	for (const [pid, p] of tree) if (pid !== rootPid && path.basename(p.comm) === kind && isBelow(pid, rootPid, tree)) return pid;
+/** A process of kind `codex` or `claude` below this pane, if any. */
+function agentBelow(kind: "codex" | "claude", rootPid: number, tree: Tree): number | null {
+	for (const [pid, p] of tree) if (pid !== rootPid && matchesAgent(p, kind) && isBelow(pid, rootPid, tree)) return pid;
 	return null;
 }
 
@@ -358,12 +482,18 @@ function findRemoteAgent(
 	for (const [pid, p] of tree) (children.get(p.ppid) ?? children.set(p.ppid, []).get(p.ppid)!).push(pid);
 	const codex: number[] = [];
 	const stack = [rootPid];
+	let fromArgs: Found | null = null;
 	for (let guard = 0; stack.length && guard < 500; guard++) {
 		const pid = stack.pop()!;
 		if (pid !== rootPid) {
 			const sid = claudeSessions.get(pid);
 			if (sid) return { kind: "claude", sessionId: sid, pid };
-			if (path.posix.basename(tree.get(pid)?.comm ?? "") === "codex") codex.push(pid);
+			const entry = tree.get(pid);
+			if (!fromArgs && entry) {
+				const a = agentFromArgs(entry.args);
+				if (a) fromArgs = { ...a, pid };
+			}
+			if (matchesAgent(entry, "codex")) codex.push(pid);
 		}
 		stack.push(...(children.get(pid) ?? []));
 	}
@@ -376,7 +506,7 @@ function findRemoteAgent(
 			}
 		}
 	}
-	return null;
+	return fromArgs;
 }
 
 async function findAgent(rootPid: number, tree: Tree): Promise<Found | null> {
@@ -385,6 +515,7 @@ async function findAgent(rootPid: number, tree: Tree): Promise<Found | null> {
 	const dir = path.join(os.homedir(), ".claude", "sessions");
 	const codex: number[] = [];
 	const stack = [rootPid];
+	let fromArgs: Found | null = null;
 	for (let guard = 0; stack.length && guard < 500; guard++) {
 		const pid = stack.pop()!;
 		if (pid !== rootPid) {
@@ -392,9 +523,14 @@ async function findAgent(rootPid: number, tree: Tree): Promise<Found | null> {
 				const d = JSON.parse(fs.readFileSync(path.join(dir, `${pid}.json`), "utf8")) as { sessionId?: unknown } | null;
 				if (typeof d?.sessionId === "string" && /^[\w-]{8,}$/.test(d.sessionId)) return { kind: "claude", sessionId: d.sessionId, pid };
 			} catch {
-			// best effort
-		}
-			if (path.basename(tree.get(pid)?.comm ?? "") === "codex") codex.push(pid);
+				// best effort
+			}
+			const entry = tree.get(pid);
+			if (!fromArgs && entry) {
+				const a = agentFromArgs(entry.args);
+				if (a) fromArgs = { ...a, pid };
+			}
+			if (matchesAgent(entry, "codex")) codex.push(pid);
 		}
 		stack.push(...(children.get(pid) ?? []));
 	}
@@ -407,7 +543,7 @@ async function findAgent(rootPid: number, tree: Tree): Promise<Found | null> {
 			}
 		}
 	}
-	return null;
+	return fromArgs;
 }
 
 /** Paths a process has open (Linux: /proc; macOS: lsof). Empty if we can't tell. */

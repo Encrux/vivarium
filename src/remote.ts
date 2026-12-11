@@ -262,11 +262,40 @@ export async function probeRemoteHost(
 }
 
 /**
+ * Read-only read of the host's saved tile session state (~/.vivarium/state/<vault>.json),
+ * so Remote SSH can resume a tile's existing Codex/Claude conversation when starting or
+ * restarting a closed tile. Touches nothing on the host.
+ */
+const READ_STATE_SCRIPT = 'f="$HOME/.vivarium/state/$1.json"; [ -r "$f" ] && cat "$f" || true';
+
+export async function readRemoteTileState(
+	sshPath: string,
+	host: string,
+	vaultName: string,
+	ctlSocket?: string | null,
+): Promise<{ lastTick: number; tiles: Record<string, Record<string, unknown>> }> {
+	const safeVault = vaultName.replace(/[^\w.-]+/g, "_");
+	try {
+		const out = await sshRunSh(sshPath, host, READ_STATE_SCRIPT, [safeVault], { ctlSocket, timeout: 6_000 });
+		if (!out.trim()) return { lastTick: 0, tiles: {} };
+		const parsed = JSON.parse(out) as { lastTick?: unknown; tiles?: unknown } | null;
+		const lastTick = typeof parsed?.lastTick === "number" && Number.isFinite(parsed.lastTick) ? parsed.lastTick : 0;
+		const tiles =
+			parsed?.tiles && typeof parsed.tiles === "object" && !Array.isArray(parsed.tiles)
+				? (parsed.tiles as Record<string, Record<string, unknown>>)
+				: {};
+		return { lastTick, tiles };
+	} catch {
+		return { lastTick: 0, tiles: {} };
+	}
+}
+
+/**
  * Read-only inspection of a remote tmux pane's process tree to find a running Claude Code or
- * Codex conversation (for `vivarium me` and `vivarium fork`). Touches nothing on the host.
+ * Codex conversation (for `vivarium me`, `vivarium fork`, and seamless Restart). Touches nothing on the host.
  */
 const INSPECT_SCRIPT = [
-	'PS_OUT=$(ps -eo pid=,ppid=,comm= 2>/dev/null || ps -A -o pid=,ppid=,comm= 2>/dev/null || true);',
+	'PS_OUT=$(ps -eo pid=,ppid=,args= 2>/dev/null || ps -A -o pid=,ppid=,args= 2>/dev/null || true);',
 	'printf "PS_START\n%s\nPS_END\n" "$PS_OUT";',
 	'if [ -d "$HOME/.claude/sessions" ]; then',
 	'for f in "$HOME/.claude/sessions"/*.json; do',
@@ -276,16 +305,16 @@ const INSPECT_SCRIPT = [
 	'printf "\nCLAUDE_END\n";',
 	'done; fi;',
 	'if [ -d /proc ]; then',
-	'for d in /proc/[0-9]*/comm; do',
+	'for d in /proc/[0-9]*/cmdline; do',
 	'[ -r "$d" ] || continue;',
-	'c=$(cat "$d" 2>/dev/null || true);',
-	'if [ "$c" = "codex" ]; then',
+	'cl=$(tr "\\000" " " < "$d" 2>/dev/null || true);',
+	'case "$cl" in *codex*)',
 	'p=$(basename "$(dirname "$d")");',
 	'for fd in /proc/"$p"/fd/*; do',
 	'[ -L "$fd" ] || continue;',
 	't=$(readlink "$fd" 2>/dev/null || true);',
-	'case "$t" in *rollout-*.jsonl|*thread-writer-locks/*.lock) printf "CODEX_FD:%s:%s\n" "$p" "$t" ;; esac;',
-	'done; fi; done; fi',
+	'case "$t" in *rollout-*.jsonl|*thread-writer-locks/*.lock|*/.codex/sessions/*.jsonl) printf "CODEX_FD:%s:%s\n" "$p" "$t" ;; esac;',
+	'done ;; esac; done; fi',
 ].join(" ");
 
 export interface RemoteInspectRaw {

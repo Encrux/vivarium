@@ -15,15 +15,17 @@ async function mount(core: VivariumCore, parent: HTMLElement, file: TFile): Prom
 		parent.createDiv({ cls: "vivarium-term-error", text: core.backendUnavailableMessage() });
 		return null;
 	}
-	const start = core.keeper.launchFor(spec); // fresh, or restored after a reboot
 	const surface = new TerminalSurface(core, parent, {
-		tileId: spec.id, launch: core.launch(spec), cwd: core.resolveCwd(spec.cwd), startLaunch: start.launch, startCwd: start.cwd,
-		relaunch: () => core.keeper.restartFor(spec),
+		tileId: spec.id,
+		launch: core.launch(spec),
+		cwd: core.resolveCwd(spec.cwd),
+		prepareStart: () => core.keeper.launchFor(spec),
+		relaunch: () => core.keeper.prepareRelaunch(spec),
 		consent: {
 			needed: () => !core.isTrusted(spec),
 			grant: () => core.trust(spec),
-			command: spec.command.trim() || "login shell",
-			cwd: start.cwd,
+			command: () => core.keeper.displayCommandFor(spec),
+			cwd: () => core.keeper.launchFor(spec).cwd,
 		},
 	});
 	void surface.start();
